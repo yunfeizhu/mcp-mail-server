@@ -11,12 +11,13 @@ import {
   PartialMoveError,
   SentAppendError,
 } from './imap-client';
-import { type EmailOptions } from './smtp-client';
+import { type EmailOptions, type RawMessageBuildResult } from './smtp-client';
 import { EMAIL_CONFIG } from './config';
 import { SerialTaskQueue } from './async-queue';
 import { FileAccessPolicy } from './file-access-policy';
 import {
   type MessageRef,
+  parseMailboxName,
   parseMessageRef,
   parseMoveMessageRef,
   parseUidBatch,
@@ -24,7 +25,9 @@ import {
 import { MAIL_TOOLS, type MailToolName } from './tool-definitions';
 import {
   type ContinueEmailThreadArgs,
+  type CreateDraftArgs,
   type DeleteMessagesArgs,
+  type DraftFolderError,
   type FindUnrepliedMessagesArgs,
   type GetMessagesArgs,
   type MoveMessagesArgs,
@@ -42,6 +45,7 @@ import {
   buildReplyRecipients,
   cleanReplySubject,
   ensureHtmlAlternative,
+  htmlToPlainText,
 } from './mail-utils';
 import { MailSearchService } from './search-service';
 import { MailConnectionManager } from './mail-connection-manager';
@@ -169,6 +173,8 @@ export class MailMCPServer {
         return await this.handleReplyToEmail(args as unknown as ReplyToEmailArgs);
       case 'continue_email_thread':
         return await this.handleContinueEmailThread(args as unknown as ContinueEmailThreadArgs);
+      case 'create_draft':
+        return await this.handleCreateDraft(args as unknown as CreateDraftArgs);
       default: {
         const exhaustiveName: never = name;
         throw new Error(`Unknown tool: ${exhaustiveName}`);
@@ -947,32 +953,7 @@ export class MailMCPServer {
     this.validateOutgoingContent(emailOptions.text, emailOptions.html);
     await this.connections.ensure(false, true);
 
-    // 处理附件
-    if (args.attachments && args.attachments.length > 0) {
-      const attachmentList: Array<{ filename: string; content: Buffer; contentType?: string }> = [];
-      let totalAttachmentBytes = 0;
-      for (const filePath of args.attachments) {
-        try {
-          const allowedFile = await this.fileAccessPolicy.readAttachmentFile(filePath);
-          totalAttachmentBytes += allowedFile.size;
-          if (totalAttachmentBytes > EMAIL_CONFIG.FILES.maxAttachmentBytes) {
-            throw new Error(
-              `Total attachment size exceeds the configured limit of ${EMAIL_CONFIG.FILES.maxAttachmentBytes} bytes`,
-            );
-          }
-          attachmentList.push({
-            filename: path.basename(allowedFile.path),
-            content: allowedFile.content,
-          });
-        } catch (error) {
-          throw new Error(
-            `Failed to read attachment file: ${filePath} - ${error instanceof Error ? error.message : String(error)}`,
-            { cause: error },
-          );
-        }
-      }
-      emailOptions.attachments = attachmentList;
-    }
+    emailOptions.attachments = await this.readOutgoingAttachments(args.attachments);
 
     try {
       const result = await this.connections.smtp.sendMail(emailOptions);
@@ -1158,6 +1139,291 @@ export class MailMCPServer {
     });
   }
 
+  private async readOutgoingAttachments(
+    filePaths?: string[],
+  ): Promise<Array<{ filename: string; content: Buffer; contentType?: string }> | undefined> {
+    if (!filePaths || filePaths.length === 0) {
+      return undefined;
+    }
+
+    const attachmentList: Array<{ filename: string; content: Buffer; contentType?: string }> = [];
+    let totalAttachmentBytes = 0;
+    for (const filePath of filePaths) {
+      try {
+        const allowedFile = await this.fileAccessPolicy.readAttachmentFile(filePath);
+        totalAttachmentBytes += allowedFile.size;
+        if (totalAttachmentBytes > EMAIL_CONFIG.FILES.maxAttachmentBytes) {
+          throw new Error(
+            `Total attachment size exceeds the configured limit of ${EMAIL_CONFIG.FILES.maxAttachmentBytes} bytes`,
+          );
+        }
+        attachmentList.push({
+          filename: path.basename(allowedFile.path),
+          content: allowedFile.content,
+        });
+      } catch (error) {
+        throw new Error(
+          `Failed to read attachment file: ${filePath} - ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
+      }
+    }
+    return attachmentList;
+  }
+
+  private validateOptionalDraftHeader(
+    value: unknown,
+    fieldName: string,
+    allowEmpty = false,
+  ): string | undefined {
+    if (value === undefined) {
+      return undefined;
+    }
+    if (typeof value !== 'string' || /[\r\n\0]/.test(value)) {
+      throw new Error(`${fieldName} must be a single-line string when provided`);
+    }
+    if (!allowEmpty && !value.trim()) {
+      throw new Error(`${fieldName} must be a non-empty string when provided`);
+    }
+    return allowEmpty ? value : value.trim();
+  }
+
+  private async buildDraftRawMessage(
+    args: CreateDraftArgs,
+    finalText: string | undefined,
+    finalHtml: string | undefined,
+    explicitMailbox: string | undefined,
+  ): Promise<RawMessageBuildResult | CallToolResult> {
+    const attachments = await this.readOutgoingAttachments(args.attachments);
+    const emailOptions: EmailOptions = {
+      to: args.to?.trim(),
+      cc: args.cc?.trim(),
+      bcc: args.bcc?.trim(),
+      subject: args.subject,
+      text: finalText,
+      html: finalHtml,
+      inReplyTo: args.inReplyTo?.trim(),
+      references: args.references?.map(ref => ref.trim()),
+      attachments,
+    };
+
+    try {
+      return await this.connections.buildRawMessageWithInfo(emailOptions);
+    } catch (error) {
+      return this.draftFolderFailureResult(
+        'build',
+        'RAW_MESSAGE_BUILD_FAILED',
+        'Could not build the raw MIME message for the draft',
+        error,
+        explicitMailbox,
+        'not-appended',
+      );
+    }
+  }
+
+  /** Save a MIME draft to the Drafts folder without touching SMTP or adding default wrapper styling. */
+  private async handleCreateDraft(args: CreateDraftArgs): Promise<CallToolResult> {
+    if (!args || (!args.text && !args.html)) {
+      throw new Error('Either text or html content is required');
+    }
+    this.validateOptionalDraftHeader(args.to, 'to');
+    this.validateOptionalDraftHeader(args.cc, 'cc');
+    this.validateOptionalDraftHeader(args.bcc, 'bcc');
+    this.validateOptionalDraftHeader(args.subject, 'subject', true);
+    this.validateOptionalDraftHeader(args.inReplyTo, 'inReplyTo');
+    if (
+      args.references !== undefined &&
+      (!Array.isArray(args.references) ||
+        args.references.length === 0 ||
+        args.references.some(ref => typeof ref !== 'string' || !ref.trim() || /[\r\n\0]/.test(ref)))
+    ) {
+      throw new Error(
+        'references must be a non-empty array of single-line Message-ID strings when provided',
+      );
+    }
+
+    const explicitMailbox =
+      args.mailbox !== undefined ? parseMailboxName(args.mailbox, 'mailbox') : undefined;
+
+    this.validateOutgoingContent(args.text, args.html);
+    this.validateOutgoingContent(args.signature?.text, args.signature?.html);
+
+    const signedContent = appendSignature(args.text, args.html, args.signature);
+    const finalHtml = signedContent.html;
+    this.validateOutgoingContent(signedContent.text, finalHtml);
+
+    const explicitSigText =
+      typeof args.signature?.text === 'string' && args.signature.text.trim()
+        ? args.signature.text
+        : undefined;
+    const derivedSigText =
+      !explicitSigText && typeof args.signature?.html === 'string' && args.signature.html.trim()
+        ? htmlToPlainText(args.signature.html) || undefined
+        : undefined;
+    const plainSignature = explicitSigText ?? derivedSigText;
+
+    let derivedText: string | undefined;
+    if (args.text !== undefined) {
+      derivedText = plainSignature ? `${args.text}\n\n${plainSignature}` : args.text;
+    } else if (args.html !== undefined) {
+      const bodyPlain = htmlToPlainText(args.html);
+      if (bodyPlain && plainSignature) {
+        derivedText = `${bodyPlain}\n\n${plainSignature}`;
+      } else {
+        derivedText = bodyPlain || plainSignature;
+      }
+    }
+    const finalText = derivedText || undefined;
+
+    this.validateOutgoingContent(finalText, finalHtml);
+
+    const builtOrError = await this.buildDraftRawMessage(
+      args,
+      finalText,
+      finalHtml,
+      explicitMailbox,
+    );
+    if ('content' in builtOrError) {
+      return builtOrError;
+    }
+    const builtDraft = builtOrError;
+
+    try {
+      await this.connections.ensure(true, false);
+    } catch (error) {
+      return this.draftFolderFailureResult(
+        'connection',
+        'IMAP_CONNECTION_FAILED',
+        'Could not connect to IMAP before saving the draft',
+        error,
+        explicitMailbox,
+        'not-appended',
+      );
+    }
+
+    let candidateMailboxes: string[];
+    if (explicitMailbox !== undefined) {
+      candidateMailboxes = [explicitMailbox];
+    } else {
+      try {
+        candidateMailboxes = await this.connections.getDraftsMailboxCandidates();
+      } catch (error) {
+        return this.draftFolderFailureResult(
+          'detect',
+          'DRAFTS_MAILBOX_NOT_FOUND',
+          'Drafts mailbox detection failed',
+          error,
+          undefined,
+          'not-appended',
+        );
+      }
+
+      if (candidateMailboxes.length === 0) {
+        return this.draftFolderFailureResult(
+          'detect',
+          'DRAFTS_MAILBOX_NOT_FOUND',
+          'No Drafts mailbox candidate was found',
+          undefined,
+          undefined,
+          'not-appended',
+        );
+      }
+    }
+
+    const flags = ['\\Draft', '\\Seen'] as const;
+    const attempts: NonNullable<DraftFolderError['attempts']> = [];
+
+    for (const draftFolder of candidateMailboxes) {
+      try {
+        const appendResult = await this.connections.imap.appendMessageToFolder(
+          builtDraft.rawMessage,
+          draftFolder,
+          flags,
+        );
+
+        if (explicitMailbox === undefined) {
+          this.connections.rememberDraftsMailbox(draftFolder);
+        }
+
+        const response: Record<string, unknown> = {
+          saved: true,
+          mailbox: draftFolder,
+          uidValidity: appendResult.uidValidity,
+          ...(appendResult.uid !== undefined ? { uid: appendResult.uid } : {}),
+          messageId: builtDraft.messageId,
+          requestedFlags: [...flags],
+          note:
+            appendResult.uid !== undefined
+              ? `Draft saved to ${draftFolder}`
+              : `Draft saved to ${draftFolder}. The server did not return APPENDUID; search ${draftFolder} to retrieve the draft UID.`,
+        };
+        return {
+          content: [{ type: 'text', text: JSON.stringify(response, null, 2) }],
+        };
+      } catch (error) {
+        if (explicitMailbox === undefined) {
+          this.connections.invalidateDraftsMailbox(draftFolder);
+        }
+        const appendError = error instanceof SentAppendError ? error : null;
+        const attempt = {
+          mailbox: draftFolder,
+          stage: appendError?.stage ?? ('append' as const),
+          outcome: appendError?.outcome ?? ('unknown' as const),
+          message: this.redactDiagnosticMessage(
+            error instanceof Error ? error.message : String(error),
+          ),
+        };
+        attempts.push(attempt);
+
+        if (attempt.stage === 'connection') {
+          return this.draftFolderFailureResult(
+            'connection',
+            'IMAP_CONNECTION_FAILED',
+            'IMAP connection was lost before saving the draft',
+            error,
+            draftFolder,
+            'not-appended',
+            attempts,
+          );
+        }
+
+        if (attempt.outcome === 'unknown') {
+          return this.draftFolderFailureResult(
+            'append',
+            'IMAP_APPEND_FAILED',
+            explicitMailbox !== undefined
+              ? `IMAP APPEND outcome is unknown for ${draftFolder}`
+              : 'IMAP APPEND outcome is unknown; no other Drafts mailbox was tried',
+            error,
+            draftFolder,
+            'unknown',
+            attempts,
+          );
+        }
+      }
+    }
+
+    const lastAttempt = attempts.at(-1);
+    const everyFailureWasSelection =
+      attempts.length > 0 && attempts.every(attempt => attempt.stage === 'select');
+    const summary =
+      explicitMailbox !== undefined
+        ? (lastAttempt?.message ?? `Could not save draft to ${explicitMailbox}`)
+        : everyFailureWasSelection
+          ? 'No Drafts mailbox candidate could be selected read-write'
+          : 'Every selectable Drafts mailbox candidate rejected the draft';
+    const detail = explicitMailbox !== undefined ? undefined : lastAttempt?.message;
+    return this.draftFolderFailureResult(
+      everyFailureWasSelection ? 'detect' : 'append',
+      everyFailureWasSelection ? 'DRAFTS_MAILBOX_NOT_FOUND' : 'IMAP_APPEND_FAILED',
+      summary,
+      detail,
+      lastAttempt?.mailbox,
+      'not-appended',
+      attempts,
+    );
+  }
+
   private validateConfig(): void {
     try {
       console.error('=== MCP Mail Server Configuration ===');
@@ -1251,6 +1517,17 @@ export class MailMCPServer {
         // created, so trying the next candidate is safe. Transport failures are
         // ambiguous and must stop to avoid duplicating a message that may have
         // reached the first mailbox.
+        if (attempt.stage === 'connection') {
+          return this.sentFolderFailure(
+            'connection',
+            'IMAP_CONNECTION_FAILED',
+            'IMAP connection was lost before saving the sent copy',
+            error,
+            sentFolder,
+            attempts,
+          );
+        }
+
         if (attempt.outcome === 'unknown') {
           return this.sentFolderFailure(
             'append',
@@ -1287,14 +1564,50 @@ export class MailMCPServer {
     mailbox?: string,
     attempts?: SentFolderError['attempts'],
   ): SentFolderSaveResult {
-    const detail =
-      error instanceof Error ? error.message : error === undefined ? '' : String(error);
-    const message = this.redactDiagnosticMessage(detail ? `${summary}: ${detail}` : summary);
+    const message = this.formatFolderFailureMessage(summary, error);
     const sentFolderError: SentFolderError = { stage, code, message };
     if (mailbox) sentFolderError.mailbox = mailbox;
     if (attempts && attempts.length > 0) sentFolderError.attempts = attempts;
     console.error(`[Email] ${message}`);
     return { saved: false, mailbox, error: sentFolderError };
+  }
+
+  private draftFolderFailureResult(
+    stage: DraftFolderError['stage'],
+    code: DraftFolderError['code'],
+    summary: string,
+    error?: unknown,
+    mailbox?: string,
+    outcome?: DraftFolderError['outcome'],
+    attempts?: DraftFolderError['attempts'],
+  ): CallToolResult {
+    const message = this.formatFolderFailureMessage(summary, error);
+    const draftFolderError: DraftFolderError = { stage, code, message };
+    if (mailbox) draftFolderError.mailbox = mailbox;
+    if (outcome) draftFolderError.outcome = outcome;
+    if (attempts && attempts.length > 0) draftFolderError.attempts = attempts;
+    console.error(`[Draft] ${message}`);
+    const payload: Record<string, unknown> = {
+      saved: false,
+      ...(outcome === 'unknown'
+        ? {
+            partial: true,
+            note: 'The IMAP connection failed before APPEND could be confirmed. Search the Drafts mailbox before retrying to avoid duplicate drafts.',
+          }
+        : {}),
+      ...(mailbox ? { mailbox } : {}),
+      error: draftFolderError,
+    };
+    return {
+      content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      isError: true,
+    };
+  }
+
+  private formatFolderFailureMessage(summary: string, error?: unknown): string {
+    const detail =
+      error instanceof Error ? error.message : error === undefined ? '' : String(error);
+    return this.redactDiagnosticMessage(detail ? `${summary}: ${detail}` : summary);
   }
 
   private redactDiagnosticMessage(message: string): string {

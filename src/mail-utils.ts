@@ -199,18 +199,168 @@ export function ensureHtmlAlternative(content: MailContent): MailContent {
   };
 }
 
+function extractTagAttribute(rawTag: string, startPos: number, targetAttr: string): string {
+  let pos = startPos;
+  const len = rawTag.length;
+  while (pos < len) {
+    while (pos < len && /[\s/]/.test(rawTag[pos])) {
+      pos += 1;
+    }
+    if (pos >= len) {
+      break;
+    }
+    const attrStart = pos;
+    while (pos < len && !/[\s=/]/.test(rawTag[pos])) {
+      pos += 1;
+    }
+    const attrName = rawTag.slice(attrStart, pos).toLowerCase();
+    while (pos < len && /\s/.test(rawTag[pos])) {
+      pos += 1;
+    }
+    let attrVal = '';
+    if (rawTag[pos] === '=') {
+      pos += 1;
+      while (pos < len && /\s/.test(rawTag[pos])) {
+        pos += 1;
+      }
+      const quote = rawTag[pos] === '"' || rawTag[pos] === "'" ? rawTag[pos] : '';
+      if (quote) {
+        pos += 1;
+        const valStart = pos;
+        while (pos < len && rawTag[pos] !== quote) {
+          pos += 1;
+        }
+        attrVal = rawTag.slice(valStart, pos);
+        if (pos < len) {
+          pos += 1;
+        }
+      } else {
+        const valStart = pos;
+        while (pos < len && !/\s/.test(rawTag[pos])) {
+          pos += 1;
+        }
+        attrVal = rawTag.slice(valStart, pos);
+      }
+    }
+    if (attrName === targetAttr) {
+      return attrVal.trim();
+    }
+  }
+  return '';
+}
+
+/** Convert HTML to readable plain text in linear time, preserving meaningful image alt text. */
 export function htmlToPlainText(html: string): string {
+  const len = html.length;
+  const chunks: string[] = [];
+  let lowerHtml: string | undefined;
+  let index = 0;
+
+  while (index < len) {
+    const lt = html.indexOf('<', index);
+    if (lt === -1) {
+      chunks.push(html.slice(index));
+      break;
+    }
+    if (lt > index) {
+      chunks.push(html.slice(index, lt));
+    }
+
+    if (html.startsWith('<!--', lt)) {
+      const endComment = html.indexOf('-->', lt + 4);
+      if (endComment === -1) {
+        break;
+      }
+      index = endComment + 3;
+      continue;
+    }
+
+    const gt = html.indexOf('>', lt + 1);
+    if (gt === -1) {
+      break;
+    }
+
+    const rawTag = html.slice(lt + 1, gt);
+    index = gt + 1;
+
+    let pos = 0;
+    while (pos < rawTag.length && /\s/.test(rawTag[pos])) {
+      pos += 1;
+    }
+    let isClosing = false;
+    if (rawTag[pos] === '/') {
+      isClosing = true;
+      pos += 1;
+      while (pos < rawTag.length && /\s/.test(rawTag[pos])) {
+        pos += 1;
+      }
+    }
+    const nameStart = pos;
+    while (pos < rawTag.length && /[a-zA-Z0-9]/.test(rawTag[pos])) {
+      pos += 1;
+    }
+    const tagName = rawTag.slice(nameStart, pos).toLowerCase();
+    if (!tagName) {
+      continue;
+    }
+
+    const isSelfClosing = !isClosing && /\/\s*$/.test(rawTag);
+    if (!isClosing && !isSelfClosing && (tagName === 'script' || tagName === 'style')) {
+      if (lowerHtml === undefined) {
+        lowerHtml = html.toLowerCase();
+      }
+      const closeNeedle = `</${tagName}`;
+      let searchPos = index;
+      let closedAt = -1;
+      while (searchPos < len) {
+        const closeIdx = lowerHtml.indexOf(closeNeedle, searchPos);
+        if (closeIdx === -1) {
+          break;
+        }
+        const afterIdx = closeIdx + closeNeedle.length;
+        const afterChar = html[afterIdx];
+        if (afterChar === '>') {
+          closedAt = afterIdx + 1;
+          break;
+        }
+        if (afterChar === undefined || /[\s/]/.test(afterChar)) {
+          const closeGt = html.indexOf('>', afterIdx);
+          closedAt = closeGt === -1 ? len : closeGt + 1;
+          break;
+        }
+        searchPos = afterIdx;
+      }
+      index = closedAt === -1 ? len : closedAt;
+      continue;
+    }
+
+    if (!isClosing && tagName === 'br') {
+      chunks.push('\n');
+    } else if (
+      isClosing &&
+      (tagName === 'p' ||
+        tagName === 'div' ||
+        tagName === 'li' ||
+        tagName === 'tr' ||
+        (tagName.length === 2 && tagName[0] === 'h' && tagName[1] >= '1' && tagName[1] <= '6'))
+    ) {
+      chunks.push('\n');
+    } else if (!isClosing && tagName === 'img') {
+      const altText = extractTagAttribute(rawTag, pos, 'alt');
+      if (altText) {
+        chunks.push(altText);
+      }
+    }
+  }
+
   const decodeCodePoint = (match: string, value: string, radix: number): string => {
     const codePoint = Number.parseInt(value, radix);
     return Number.isInteger(codePoint) && codePoint >= 0 && codePoint <= 0x10ffff
       ? String.fromCodePoint(codePoint)
       : match;
   };
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-    .replace(/<\s*br\s*\/?\s*>/gi, '\n')
-    .replace(/<\s*\/\s*(p|div|li|tr|h[1-6])\s*>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
+  return chunks
+    .join('')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
     .replace(/&lt;/gi, '<')
