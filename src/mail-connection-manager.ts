@@ -1,6 +1,11 @@
 import { EMAIL_CONFIG } from './config';
 import { IMAPClient, type IMAPConfig } from './imap-client';
-import { SMTPClient, type SMTPConfig } from './smtp-client';
+import {
+  type EmailOptions,
+  type RawMessageBuildResult,
+  SMTPClient,
+  type SMTPConfig,
+} from './smtp-client';
 
 const COMMON_SENT_MAILBOX_NAMES = [
   'INBOX.Sent',
@@ -11,12 +16,24 @@ const COMMON_SENT_MAILBOX_NAMES = [
   '已发送',
 ] as const;
 
+const COMMON_DRAFTS_MAILBOX_NAMES = [
+  'Drafts',
+  'INBOX.Drafts',
+  'Draft',
+  'DRAFTS',
+  '草稿箱',
+  '草稿',
+] as const;
+
+type SpecialMailboxRole = 'sent' | 'drafts';
+
 export class MailConnectionManager {
   private imapClient: IMAPClient | null = null;
   private smtpClient: SMTPClient | null = null;
   private isInitializingIMAP = false;
   private isInitializingSMTP = false;
   private sentMailboxName: string | undefined;
+  private draftsMailboxName: string | undefined;
 
   get imap(): IMAPClient {
     if (!this.imapClient) throw new Error('IMAP client is not connected');
@@ -49,6 +66,7 @@ export class MailConnectionManager {
       await client.connect();
       this.imapClient = client;
       this.sentMailboxName = undefined;
+      this.draftsMailboxName = undefined;
       console.error('[IMAP] Auto-connection successful');
     } catch (error) {
       this.imapClient = null;
@@ -116,26 +134,12 @@ export class MailConnectionManager {
   }
 
   async getSentMailboxCandidates(includeCached = true): Promise<string[]> {
-    const candidates: string[] =
-      includeCached && this.sentMailboxName ? [this.sentMailboxName] : [];
-    try {
-      const boxes = await this.imap.getBoxes();
-      candidates.push(...this.findMailboxesBySentAttribute(boxes));
-    } catch (error) {
-      console.error(
-        '[IMAP] getBoxes failed during sent mailbox detection:',
-        error instanceof Error ? error.message : String(error),
-      );
-    }
-    candidates.push(...COMMON_SENT_MAILBOX_NAMES);
-
-    const seen = new Set<string>();
-    return candidates.filter(candidate => {
-      const key = candidate.toUpperCase() === 'INBOX' ? 'INBOX' : candidate;
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    });
+    return this.getSpecialMailboxCandidates(
+      'sent',
+      '\\sent',
+      COMMON_SENT_MAILBOX_NAMES,
+      includeCached ? this.sentMailboxName : undefined,
+    );
   }
 
   rememberSentMailbox(mailbox: string): void {
@@ -146,6 +150,61 @@ export class MailConnectionManager {
     if (!mailbox || this.sentMailboxName === mailbox) {
       this.sentMailboxName = undefined;
     }
+  }
+
+  async getDraftsMailboxCandidates(includeCached = true): Promise<string[]> {
+    return this.getSpecialMailboxCandidates(
+      'drafts',
+      '\\drafts',
+      COMMON_DRAFTS_MAILBOX_NAMES,
+      includeCached ? this.draftsMailboxName : undefined,
+    );
+  }
+
+  rememberDraftsMailbox(mailbox: string): void {
+    this.draftsMailboxName = mailbox;
+  }
+
+  invalidateDraftsMailbox(mailbox?: string): void {
+    if (!mailbox || this.draftsMailboxName === mailbox) {
+      this.draftsMailboxName = undefined;
+    }
+  }
+
+  /** Build raw MIME offline without requiring a live SMTP transport socket. */
+  buildRawMessageWithInfo(
+    options: EmailOptions,
+    messageId?: string,
+  ): Promise<RawMessageBuildResult> {
+    const client = this.smtpClient ?? new SMTPClient(EMAIL_CONFIG.SMTP);
+    return client.buildRawMessageWithInfo(options, messageId);
+  }
+
+  private async getSpecialMailboxCandidates(
+    role: SpecialMailboxRole,
+    specialAttribute: string,
+    commonNames: readonly string[],
+    cachedMailbox?: string,
+  ): Promise<string[]> {
+    const candidates: string[] = cachedMailbox ? [cachedMailbox] : [];
+    try {
+      const boxes = await this.imap.getBoxes();
+      candidates.push(...this.findMailboxesByAttribute(boxes, specialAttribute));
+    } catch (error) {
+      console.error(
+        `[IMAP] getBoxes failed during ${role} mailbox detection:`,
+        error instanceof Error ? error.message : String(error),
+      );
+    }
+    candidates.push(...commonNames);
+
+    const seen = new Set<string>();
+    return candidates.filter(candidate => {
+      const key = candidate.toUpperCase() === 'INBOX' ? 'INBOX' : candidate;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
   }
 
   getStatus(): object {
@@ -270,6 +329,7 @@ export class MailConnectionManager {
     const client = this.imapClient;
     this.imapClient = null;
     this.sentMailboxName = undefined;
+    this.draftsMailboxName = undefined;
     if (client) await client.disconnect();
   }
 
@@ -279,7 +339,13 @@ export class MailConnectionManager {
     if (client) await client.disconnect();
   }
 
-  private findMailboxesBySentAttribute(nodes: any, prefix = '', results: string[] = []): string[] {
+  private findMailboxesByAttribute(
+    nodes: any,
+    attributeName: string,
+    prefix = '',
+    results: string[] = [],
+  ): string[] {
+    const targetAttribute = attributeName.toLowerCase();
     for (const [name, box] of Object.entries(nodes) as [string, any][]) {
       const fullPath = prefix ? `${prefix}${box.delimiter || '.'}${name}` : name;
       if (
@@ -287,12 +353,14 @@ export class MailConnectionManager {
         !box.attribs.some(
           (attribute: unknown) => String(attribute).toLowerCase() === '\\noselect',
         ) &&
-        box.attribs.some((attribute: unknown) => String(attribute).toLowerCase() === '\\sent')
+        box.attribs.some(
+          (attribute: unknown) => String(attribute).toLowerCase() === targetAttribute,
+        )
       ) {
         results.push(fullPath);
       }
       if (box.children) {
-        this.findMailboxesBySentAttribute(box.children, fullPath, results);
+        this.findMailboxesByAttribute(box.children, attributeName, fullPath, results);
       }
     }
     return results;

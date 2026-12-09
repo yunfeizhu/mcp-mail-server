@@ -71,6 +71,11 @@ export interface MoveMessageResult {
   destinationUid?: number;
 }
 
+export interface AppendMessageResult {
+  uidValidity: number;
+  uid?: number;
+}
+
 export interface FetchByteBudget {
   used: number;
   limit: number;
@@ -121,7 +126,7 @@ export class DeleteMessageError extends Error {
 export class SentAppendError extends Error {
   constructor(
     message: string,
-    readonly stage: 'select' | 'append',
+    readonly stage: 'connection' | 'select' | 'append',
     readonly outcome: 'not-appended' | 'unknown',
   ) {
     super(message);
@@ -1191,65 +1196,91 @@ export class IMAPClient extends EventEmitter {
     return this.config?.username || null;
   }
 
-  // 保存邮件到指定文件夹（用于已发送邮件）
-  async saveMessageToFolder(messageContent: string | Buffer, folderName: string): Promise<void> {
+  /** Append a MIME message to an IMAP folder with custom flags, returning UIDVALIDITY and APPENDUID when available. */
+  async appendMessageToFolder(
+    messageContent: string | Buffer,
+    folderName: string,
+    flags: readonly string[] = ['\\Seen'],
+  ): Promise<AppendMessageResult> {
     if (!this.connected) {
-      throw new Error('IMAP client is not connected');
+      throw new SentAppendError('IMAP client is not connected', 'connection', 'not-appended');
     }
 
     // Some IMAP servers reject APPEND while any mailbox is selected read-only,
-    // even when APPEND names a different destination mailbox. Select the sent
+    // even when APPEND names a different destination mailbox. Select the target
     // mailbox read-write first so the operation works with those servers.
+    let targetMailbox: string;
+    let boxInfo: MailboxInfo;
     try {
-      await this.openBox(folderName, false);
+      targetMailbox = parseMailboxName(folderName, 'Target mailbox');
+      boxInfo = await this.openBox(targetMailbox, false);
     } catch (error) {
       throw new SentAppendError(
-        `Could not select sent mailbox ${folderName} read-write: ${error instanceof Error ? error.message : String(error)}`,
+        `Could not select mailbox ${folderName} read-write: ${error instanceof Error ? error.message : String(error)}`,
         'select',
         'not-appended',
       );
     }
 
+    let appendedUid: number | undefined;
     try {
-      await this.runOperation<void>(`APPEND ${folderName}`, (imap, resolve, reject) => {
-        imap.append(
-          messageContent,
-          {
-            mailbox: folderName,
-            flags: ['\\Seen'],
-            // Let the IMAP server assign INTERNALDATE. imap@0.8.19 validates
-            // this optional field with util.isDate, which was removed in
-            // Node.js 23 and breaks APPEND on newer runtimes.
-          },
-          err => {
-            if (err) {
-              console.error(`[IMAP] Failed to save message to ${folderName}:`, err.message);
-              const responseType = String(
-                (err as Error & { type?: unknown }).type || '',
-              ).toLowerCase();
-              const outcome =
-                responseType === 'no' || responseType === 'bad' ? 'not-appended' : 'unknown';
-              reject(
-                new SentAppendError(
-                  `Failed to save message to ${folderName}: ${err.message}`,
-                  'append',
-                  outcome,
-                ),
-              );
-              return;
-            }
-            console.error(`[IMAP] Message successfully saved to ${folderName}`);
-            resolve();
-          },
-        );
-      });
+      type AppendCallback = (error: Error | null, newUid?: number | string) => void;
+      appendedUid = await this.runOperation<number | undefined>(
+        `APPEND ${targetMailbox}`,
+        (imap, resolve, reject) => {
+          const append = imap.append.bind(imap) as unknown as (
+            data: string | Buffer,
+            options: { mailbox: string; flags: string[] },
+            callback: AppendCallback,
+          ) => void;
+          append(
+            messageContent,
+            {
+              mailbox: targetMailbox,
+              flags: [...flags],
+              // Let the IMAP server assign INTERNALDATE. imap@0.8.19 validates
+              // this optional field with util.isDate, which was removed in
+              // Node.js 23 and breaks APPEND on newer runtimes.
+            },
+            (err, newUid) => {
+              if (err) {
+                console.error(`[IMAP] Failed to save message to ${targetMailbox}:`, err.message);
+                const responseType = String(
+                  (err as Error & { type?: unknown }).type || '',
+                ).toLowerCase();
+                const outcome =
+                  responseType === 'no' || responseType === 'bad' ? 'not-appended' : 'unknown';
+                reject(
+                  new SentAppendError(
+                    `Failed to save message to ${targetMailbox}: ${err.message}`,
+                    'append',
+                    outcome,
+                  ),
+                );
+                return;
+              }
+              console.error(`[IMAP] Message successfully saved to ${targetMailbox}`);
+              resolve(this.parseDestinationUid(newUid));
+            },
+          );
+        },
+      );
     } catch (error) {
       if (error instanceof SentAppendError) throw error;
       throw new SentAppendError(
-        `Failed to save message to ${folderName}: ${error instanceof Error ? error.message : String(error)}`,
+        `Failed to save message to ${targetMailbox}: ${error instanceof Error ? error.message : String(error)}`,
         'append',
         'unknown',
       );
     }
+
+    return appendedUid === undefined
+      ? { uidValidity: boxInfo.uidvalidity }
+      : { uidValidity: boxInfo.uidvalidity, uid: appendedUid };
+  }
+
+  // 保存邮件到指定文件夹（用于已发送邮件）
+  async saveMessageToFolder(messageContent: string | Buffer, folderName: string): Promise<void> {
+    await this.appendMessageToFolder(messageContent, folderName, ['\\Seen']);
   }
 }

@@ -207,7 +207,7 @@ env_vars = [
 
 ## 工具能力一览
 
-服务提供 14 个工具，邮件操作均通过明确的邮箱引用定位邮件。
+服务提供 15 个工具，邮件操作均通过明确的邮箱引用定位邮件。
 
 | 能力       | 工具                                                                                                |
 | ---------- | --------------------------------------------------------------------------------------------------- |
@@ -215,7 +215,7 @@ env_vars = [
 | 邮箱文件夹 | `list_mailboxes`                                                                                    |
 | 搜索发现   | `search_messages`、`find_unreplied_messages`                                                        |
 | 邮件处理   | `get_message`、`get_messages`、`move_message`、`move_messages`、`delete_message`、`delete_messages` |
-| 撰写发送   | `send_email`、`reply_to_email`、`continue_email_thread`                                             |
+| 撰写发送   | `send_email`、`reply_to_email`、`continue_email_thread`、`create_draft`                             |
 | 附件处理   | `get_message` 返回附件元数据，`save_attachment` 保存文件                                            |
 
 <details>
@@ -259,6 +259,7 @@ env_vars = [
 - **send_email**: `to` (字符串), `subject` (字符串), `text` (字符串, 可选), `html` (字符串, 可选), `signature` (对象, 可选：包含 `text` 和/或 `html`), `cc` (字符串, 可选), `bcc` (字符串, 可选), `attachments` (字符串数组, 可选, 绝对文件路径)。`text` 和 `html` 至少提供一个。
 - **reply_to_email**: `mailbox` (字符串), `originalUid` (数字), `uidValidity` (数字, 可选), `text` (字符串, 可选), `html` (字符串, 可选), `signature` (对象, 可选：包含 `text` 和/或 `html`), `replyToAll` (布尔值, 默认 false), `includeOriginal` (布尔值, 默认 true)。`text` 和 `html` 至少提供一个。
 - **continue_email_thread**: `subject` (字符串), `recipient` (字符串, 可选，用于缩小匹配范围), `since` (字符串, 可选), `text` (字符串, 可选), `html` (字符串, 可选), `signature` (对象, 可选), `replyToAll` (布尔值, 默认 true), `includeOriginal` (布尔值, 默认 true)。它会在自动识别的已发送目录中寻找规范化主题完全一致的最新邮件，确认存在 Message-ID 后回复该邮件，使日报、周报保持在同一线程中，并默认携带上一封邮件的完整正文；正文仍受 `MAIL_MAX_BODY_CHARACTERS` 安全上限约束。
+- **create_draft**: `to` (字符串, 可选), `subject` (字符串, 可选), `text` (字符串, 可选), `html` (字符串, 可选), `signature` (对象, 可选：包含 `text` 和/或 `html`), `cc` (字符串, 可选), `bcc` (字符串, 可选), `attachments` (字符串数组, 可选, 绝对文件路径), `inReplyTo` (字符串, 可选), `references` (字符串数组, 可选), `mailbox` (字符串, 可选，指定草稿箱)。`text` 和 `html` 至少提供一个。在本地构造 MIME 草稿（保留干净的语义化 HTML，不为草稿外层套默认样式；纯 HTML 草稿在存在可提取文本或图片 `alt` 文本时自动派生 `text/plain` alternative，无任何可提取文本时仅保存 HTML 部分），然后通过 IMAP `APPEND` 写入自动识别或指定的草稿箱（请求 `\\Draft` 和 `\\Seen` 标志并以 `requestedFlags` 返回，实际保存的标志取决于服务器权限），无需 SMTP 连接。
 
 周期报告的自然语言调用示例：
 

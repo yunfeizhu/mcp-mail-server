@@ -36,6 +36,7 @@ import {
   cleanReplySubject,
   ensureHtmlAlternative,
   extractEmailsFromAddressField,
+  htmlToPlainText,
 } from '../src/mail-utils';
 import { parseMessageRef, parseMoveMessageRef } from '../src/message-ref';
 import { isPathInsideRoot } from '../src/path-policy';
@@ -3028,4 +3029,404 @@ test('MailSearchService determines reply state from thread headers without subje
   assert.equal(result.unknownCount, 1);
   assert.equal(result.messages[0].uid, 1);
   assert.equal(result.unknownMessages[0].uid, 3);
+});
+
+test('IMAPClient.appendMessageToFolder supports custom draft flags, APPENDUID parsing, and Node 23+ options', async () => {
+  const client = new IMAPClient({
+    host: 'imap.example.com',
+    port: 993,
+    username: 'sender@example.com',
+    password: 'not-used',
+  });
+  client.connected = true;
+
+  let appendOptions: any;
+  const callerFlags = ['\\Draft', '\\Seen'] as const;
+  client.openBox = async (mailbox: string, readOnly: boolean) => {
+    assert.equal(mailbox, 'Drafts');
+    assert.equal(readOnly, false);
+    return { uidvalidity: 42 };
+  };
+  client.imap = {
+    append(content: Buffer, options: any, callback: (err: Error | null, newUid?: number) => void) {
+      appendOptions = options;
+      assert.deepEqual(options.flags, ['\\Draft', '\\Seen']);
+      options.flags.push('\\MutatedCheck');
+      assert.equal(content.toString(), 'raw-draft');
+      assert.equal(options.mailbox, 'Drafts');
+      assert.equal('date' in options, false);
+      callback(null, 99);
+    },
+  };
+
+  const result = await client.appendMessageToFolder(
+    Buffer.from('raw-draft'),
+    'Drafts',
+    callerFlags,
+  );
+  assert.deepEqual(result, { uidValidity: 42, uid: 99 });
+  assert.deepEqual(callerFlags, ['\\Draft', '\\Seen']);
+
+  const dependencyClient = new TestImap({
+    user: 'sender@example.com',
+    password: 'not-used',
+    host: 'imap.example.com',
+  });
+  assert.doesNotThrow(() => {
+    dependencyClient.append(Buffer.from('raw-draft'), appendOptions, () => undefined);
+  });
+
+  await assert.rejects(
+    () => client.appendMessageToFolder(Buffer.from('raw-draft'), '   ', callerFlags),
+    (error: any) => {
+      assert.equal(error instanceof SentAppendError, true);
+      assert.equal(error.stage, 'select');
+      assert.equal(error.outcome, 'not-appended');
+      return true;
+    },
+  );
+
+  client.connected = false;
+  await assert.rejects(
+    () => client.appendMessageToFolder(Buffer.from('raw-draft'), 'Drafts', callerFlags),
+    (error: any) => {
+      assert.equal(error instanceof SentAppendError, true);
+      assert.equal(error.stage, 'connection');
+      assert.equal(error.outcome, 'not-appended');
+      return true;
+    },
+  );
+});
+
+test('htmlToPlainText processes malformed/unclosed tags in linear time and extracts img alt text', () => {
+  const unclosedScript = '<script '.repeat(25_000);
+  const start = performance.now();
+  assert.equal(htmlToPlainText(unclosedScript), '');
+  assert.equal(htmlToPlainText('<script>'.repeat(25_000)), '');
+  const elapsedMs = performance.now() - start;
+  assert.ok(elapsedMs < 500, `Expected linear htmlToPlainText under 500ms, took ${elapsedMs}ms`);
+
+  assert.equal(
+    htmlToPlainText(
+      '<!-- hidden --><img title="x alt=\'ignored\'" data-alt="wrong" src="cid:logo" alt="Company &amp; Co.">',
+    ),
+    'Company & Co.',
+  );
+  assert.equal(htmlToPlainText('<img src="cid:spacer" alt="   ">'), '');
+});
+
+test('MailConnectionManager prioritizes selectable \\Drafts mailboxes, caches, and falls back when getBoxes fails', async () => {
+  const [{ MailConnectionManager }] = await loadMailRuntime();
+  const manager = new MailConnectionManager();
+  let failGetBoxes = false;
+  manager.imapClient = {
+    async getBoxes() {
+      if (failGetBoxes) {
+        throw new Error('LIST unavailable');
+      }
+      return {
+        BrokenDrafts: { attribs: ['\\Noselect', '\\Drafts'], delimiter: '/', children: null },
+        Work: {
+          attribs: ['\\Noselect'],
+          delimiter: '/',
+          children: {
+            'Drafts Box': {
+              attribs: ['\\HasNoChildren', '\\Drafts'],
+              delimiter: '/',
+              children: null,
+            },
+          },
+        },
+      };
+    },
+  };
+
+  const initialCandidates = await manager.getDraftsMailboxCandidates();
+  assert.equal(initialCandidates[0], 'Work/Drafts Box');
+  assert.equal(initialCandidates.includes('BrokenDrafts'), false);
+  assert.equal(initialCandidates.includes('Drafts'), true);
+
+  manager.rememberDraftsMailbox('INBOX.Drafts');
+  const cachedCandidates = await manager.getDraftsMailboxCandidates();
+  assert.equal(cachedCandidates[0], 'INBOX.Drafts');
+  assert.equal(cachedCandidates[1], 'Work/Drafts Box');
+
+  manager.invalidateDraftsMailbox('INBOX.Drafts');
+  assert.equal(manager.draftsMailboxName, undefined);
+
+  failGetBoxes = true;
+  const fallbackCandidates = await manager.getDraftsMailboxCandidates();
+  assert.deepEqual(fallbackCandidates.slice(0, 4), ['Drafts', 'INBOX.Drafts', 'Draft', 'DRAFTS']);
+});
+
+test('MailMCPServer.create_draft saves semantic HTML, Bcc, attachments, and HTML-only signature fallback without SMTP', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  const tempRoot = await mkdtemp(path.join(tmpdir(), 'mcp-mail-draft-att-'));
+  const attachmentPath = path.join(tempRoot, 'notes.txt');
+  await writeFile(attachmentPath, 'draft attachment payload', 'utf8');
+  server.fileAccessPolicy = new FileAccessPolicy({
+    allowedRoots: [tempRoot],
+    maxAttachmentBytes: 1024 * 1024,
+  });
+
+  const ensureCalls: Array<{ imap: boolean; smtp: boolean }> = [];
+  let appended: { raw: Buffer; mailbox: string; flags: readonly string[] } | undefined;
+  let rememberedDrafts: string | undefined;
+
+  server.connections = {
+    async ensure(requireIMAP = false, requireSMTP = false) {
+      ensureCalls.push({ imap: requireIMAP, smtp: requireSMTP });
+    },
+    async getDraftsMailboxCandidates() {
+      return ['INBOX.Drafts', 'Drafts'];
+    },
+    rememberDraftsMailbox(mailbox: string) {
+      rememberedDrafts = mailbox;
+    },
+    invalidateDraftsMailbox() {},
+    buildRawMessageWithInfo(options: any, messageId?: string) {
+      return new SMTPClient({
+        host: 'localhost',
+        port: 465,
+        secure: true,
+        username: 'test@example.com',
+        password: 'not-used',
+        fromAddress: 'test@example.com',
+      }).buildRawMessageWithInfo(options, messageId);
+    },
+    imap: {
+      async appendMessageToFolder(raw: Buffer, mailbox: string, flags: readonly string[]) {
+        if (mailbox === 'INBOX.Drafts') {
+          throw new SentAppendError('missing INBOX.Drafts', 'select', 'not-appended');
+        }
+        appended = { raw, mailbox, flags };
+        return { uidValidity: 11, uid: 305 };
+      },
+    },
+  };
+
+  try {
+    const response = await server.handleCreateDraft({
+      to: 'recipient@example.com',
+      bcc: 'bcc-keep@example.com',
+      subject: 'Rich HTML draft',
+      html: '<h1>Heading</h1><p><b>Bold</b> and <i>italic</i></p>',
+      attachments: [attachmentPath],
+      inReplyTo: '<orig@example.com>',
+      references: ['<root@example.com>', '<orig@example.com>'],
+    });
+    assert.equal(response.isError, undefined);
+    const payload = JSON.parse(response.content[0].text);
+    assert.equal(payload.saved, true);
+    assert.equal(payload.mailbox, 'Drafts');
+    assert.equal(payload.uid, 305);
+    assert.equal(payload.uidValidity, 11);
+    assert.deepEqual(payload.requestedFlags, ['\\Draft', '\\Seen']);
+    assert.ok(payload.messageId);
+    assert.equal(rememberedDrafts, 'Drafts');
+    assert.deepEqual(ensureCalls, [{ imap: true, smtp: false }]);
+    assert.ok(appended);
+    assert.equal(appended.mailbox, 'Drafts');
+    assert.deepEqual(appended.flags, ['\\Draft', '\\Seen']);
+
+    const parsed = await simpleParser(appended.raw);
+    assert.equal(parsed.subject, 'Rich HTML draft');
+    assert.deepEqual(extractEmailsFromAddressField(parsed.bcc), ['bcc-keep@example.com']);
+    assert.equal(parsed.inReplyTo, '<orig@example.com>');
+    assert.deepEqual(parsed.references, ['<root@example.com>', '<orig@example.com>']);
+    assert.equal(parsed.html, '<h1>Heading</h1><p><b>Bold</b> and <i>italic</i></p>');
+    assert.doesNotMatch(parsed.html || '', /<div style=/);
+    assert.match(parsed.text || '', /Heading/);
+    assert.match(parsed.text || '', /Bold and italic/);
+    assert.equal(parsed.attachments.length, 1);
+    assert.equal(parsed.attachments[0].filename, 'notes.txt');
+    assert.equal(parsed.attachments[0].content.toString('utf8'), 'draft attachment payload');
+
+    const dualBodyResponse = await server.handleCreateDraft({
+      text: 'Plain body',
+      html: '<p>HTML body</p>',
+      signature: { html: '<strong>-- HTML Sig</strong>' },
+    });
+    assert.equal(dualBodyResponse.isError, undefined);
+    const dualParsed = await simpleParser(appended.raw);
+    assert.match(dualParsed.html || '', /<strong>-- HTML Sig<\/strong>/);
+    assert.match(dualParsed.text || '', /Plain body\n\n-- HTML Sig/);
+
+    const distinctSigResponse = await server.handleCreateDraft({
+      html: '<p>Quarterly numbers</p>',
+      signature: { text: 'Finance Dept', html: '<b>Finance Team</b>' },
+    });
+    assert.equal(distinctSigResponse.isError, undefined);
+    const distinctSigParsed = await simpleParser(appended.raw);
+    assert.match(distinctSigParsed.html || '', /<b>Finance Team<\/b>/);
+    assert.equal(distinctSigParsed.text?.trim(), 'Quarterly numbers\n\nFinance Dept');
+
+    const imgAltResponse = await server.handleCreateDraft({
+      html: '<img src="cid:logo" alt="Company &amp; Co. Logo">',
+    });
+    assert.equal(imgAltResponse.isError, undefined);
+    assert.match(appended.raw.toString('utf8'), /Content-Type:\s*text\/plain/i);
+    const imgAltParsed = await simpleParser(appended.raw);
+    assert.equal(imgAltParsed.text?.trim(), 'Company & Co. Logo');
+
+    const imgNoAltResponse = await server.handleCreateDraft({
+      html: '<img src="cid:spacer">',
+    });
+    assert.equal(imgNoAltResponse.isError, undefined);
+    assert.doesNotMatch(appended.raw.toString('utf8'), /Content-Type:\s*text\/plain/i);
+    assert.match(appended.raw.toString('utf8'), /Content-Type:\s*text\/html/i);
+    const imgNoAltParsed = await simpleParser(appended.raw);
+    assert.equal(String(imgNoAltParsed.html || '').trim(), '<img src="cid:spacer">');
+  } finally {
+    await server.server.close();
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('MailMCPServer.create_draft respects explicit mailbox override, fails offline before IMAP connect, and includes anti-retry note on unknown APPEND', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  const explicitAttempts: string[] = [];
+  const unknownAttempts: string[] = [];
+  let ensureCount = 0;
+
+  const smtp = new SMTPClient({
+    host: 'localhost',
+    port: 465,
+    secure: true,
+    username: 'test@example.com',
+    password: 'not-used',
+  });
+  smtp.transporter = {
+    async sendMail() {
+      assert.fail('sendMail should reject whitespace recipients before hitting transporter');
+    },
+  };
+  await assert.rejects(
+    () => smtp.sendMail({ to: '   ', text: 'Body' }),
+    /Recipient address \(to\) is required/,
+  );
+  await assert.rejects(
+    () => smtp.sendMail({ to: ['   '], text: 'Body' }),
+    /Recipient address \(to\) is required/,
+  );
+  await assert.rejects(
+    () =>
+      smtp.buildRawMessageWithInfo({
+        to: 'a@example.com',
+        cc: 'b@example.com\r\nBcc: injected@example.com',
+        text: 'Body',
+      }),
+    /control line breaks/,
+  );
+
+  server.connections = {
+    async ensure() {
+      ensureCount += 1;
+    },
+    async getDraftsMailboxCandidates() {
+      return ['Drafts', 'INBOX.Drafts'];
+    },
+    rememberDraftsMailbox() {},
+    invalidateDraftsMailbox() {},
+    buildRawMessageWithInfo(options: any, messageId?: string) {
+      return smtp.buildRawMessageWithInfo(options, messageId);
+    },
+    imap: {
+      async appendMessageToFolder(_raw: Buffer, mailbox: string) {
+        explicitAttempts.push(mailbox);
+        throw new SentAppendError(
+          `Could not select mailbox ${mailbox} read-write: no such mailbox`,
+          'select',
+          'not-appended',
+        );
+      },
+    },
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        server.handleCreateDraft({
+          cc: 'a@example.com\r\nBcc: spy@example.com',
+          text: 'Header injection attempt',
+        }),
+      /cc must be a single-line string/,
+    );
+    assert.equal(ensureCount, 0);
+
+    const buildFail = await server.handleCreateDraft({
+      to: '<"bad<addr"@example.com>',
+      text: 'Offline build fail before IMAP connect',
+    });
+    assert.equal(buildFail.isError, true);
+    assert.equal(ensureCount, 0);
+    assert.equal(JSON.parse(buildFail.content[0].text).error.code, 'RAW_MESSAGE_BUILD_FAILED');
+
+    const explicitError = await server.handleCreateDraft({
+      mailbox: 'CustomDrafts',
+      text: 'Plain draft body',
+    });
+    assert.equal(explicitError.isError, true);
+    assert.deepEqual(explicitAttempts, ['CustomDrafts']);
+    const explicitPayload = JSON.parse(explicitError.content[0].text);
+    assert.equal(explicitPayload.saved, false);
+    assert.equal(explicitPayload.error.code, 'DRAFTS_MAILBOX_NOT_FOUND');
+    assert.equal(
+      explicitPayload.error.message,
+      'Could not select mailbox CustomDrafts read-write: no such mailbox',
+    );
+
+    const ensureBeforeOversizedSig = ensureCount;
+    await assert.rejects(
+      () =>
+        server.handleCreateDraft({
+          html: '<p>Short body</p>',
+          signature: { html: 'x'.repeat(250_000) },
+        }),
+      /HTML body exceeds the configured limit/,
+    );
+    assert.equal(ensureCount, ensureBeforeOversizedSig);
+
+    const disconnectedAttempts: string[] = [];
+    server.connections.imap = {
+      async appendMessageToFolder(_raw: Buffer, mailbox: string) {
+        disconnectedAttempts.push(mailbox);
+        throw new SentAppendError('IMAP client is not connected', 'connection', 'not-appended');
+      },
+    };
+    const disconnectedError = await server.handleCreateDraft({
+      text: 'Lost socket after ensure',
+    });
+    assert.equal(disconnectedError.isError, true);
+    assert.deepEqual(disconnectedAttempts, ['Drafts']);
+    const disconnectedPayload = JSON.parse(disconnectedError.content[0].text);
+    assert.equal(disconnectedPayload.saved, false);
+    assert.equal(disconnectedPayload.partial, undefined);
+    assert.equal(disconnectedPayload.note, undefined);
+    assert.equal(disconnectedPayload.error.stage, 'connection');
+    assert.equal(disconnectedPayload.error.code, 'IMAP_CONNECTION_FAILED');
+    assert.equal(disconnectedPayload.error.outcome, 'not-appended');
+
+    server.connections.imap = {
+      async appendMessageToFolder(_raw: Buffer, mailbox: string) {
+        unknownAttempts.push(mailbox);
+        throw new SentAppendError('connection dropped during APPEND', 'append', 'unknown');
+      },
+    };
+    const unknownError = await server.handleCreateDraft({
+      text: 'Ambiguous draft append',
+    });
+    assert.equal(unknownError.isError, true);
+    assert.deepEqual(unknownAttempts, ['Drafts']);
+    const unknownPayload = JSON.parse(unknownError.content[0].text);
+    assert.equal(unknownPayload.saved, false);
+    assert.equal(unknownPayload.partial, true);
+    assert.match(unknownPayload.note, /Search the Drafts mailbox before retrying/);
+    assert.equal(unknownPayload.error.code, 'IMAP_APPEND_FAILED');
+    assert.equal(unknownPayload.error.outcome, 'unknown');
+  } finally {
+    await server.server.close();
+  }
 });

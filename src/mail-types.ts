@@ -118,6 +118,38 @@ export interface SendEmailArgs {
   attachments?: string[];
 }
 
+export interface CreateDraftArgs {
+  to?: string;
+  cc?: string;
+  bcc?: string;
+  subject?: string;
+  text?: string;
+  html?: string;
+  signature?: EmailSignature;
+  attachments?: string[];
+  inReplyTo?: string;
+  references?: string[];
+  mailbox?: string;
+}
+
+export interface DraftFolderError {
+  stage: 'connection' | 'detect' | 'build' | 'append';
+  code:
+    | 'IMAP_CONNECTION_FAILED'
+    | 'DRAFTS_MAILBOX_NOT_FOUND'
+    | 'RAW_MESSAGE_BUILD_FAILED'
+    | 'IMAP_APPEND_FAILED';
+  message: string;
+  mailbox?: string;
+  outcome?: 'not-appended' | 'unknown';
+  attempts?: Array<{
+    mailbox: string;
+    stage: 'connection' | 'select' | 'append';
+    outcome: 'not-appended' | 'unknown';
+    message: string;
+  }>;
+}
+
 export interface SentFolderError {
   stage: 'connection' | 'detect' | 'build' | 'append';
   code:
@@ -129,7 +161,7 @@ export interface SentFolderError {
   mailbox?: string;
   attempts?: Array<{
     mailbox: string;
-    stage: 'select' | 'append';
+    stage: 'connection' | 'select' | 'append';
     outcome: 'not-appended' | 'unknown';
     message: string;
   }>;

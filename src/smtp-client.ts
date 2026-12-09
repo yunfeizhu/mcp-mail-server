@@ -19,10 +19,10 @@ export interface SMTPConfig {
 
 export interface EmailOptions {
   from?: string;
-  to: string | string[];
+  to?: string | string[];
   cc?: string | string[];
   bcc?: string | string[];
-  subject: string;
+  subject?: string;
   text?: string;
   html?: string;
   messageId?: string;
@@ -35,6 +35,11 @@ export interface EmailOptions {
   }>;
 }
 
+export interface RawMessageBuildResult {
+  rawMessage: Buffer;
+  messageId: string;
+}
+
 export interface EmailResult {
   messageId: string;
   response: string;
@@ -42,8 +47,11 @@ export interface EmailResult {
   rejected: string[];
 }
 
-/** Reject mailbox characters that Nodemailer would silently rewrite before SMTP delivery. */
+/** Reject control line breaks and mailbox characters that Nodemailer would silently rewrite. */
 function assertSmtpAddressList(value: string): void {
+  if (/[\r\n\0]/.test(value)) {
+    throw new Error('Address headers cannot contain control line breaks or NUL characters');
+  }
   if (
     /[<>]/.test(value) &&
     addressparser(value, { flatten: true }).some(({ address }) => /[<>]/.test(address))
@@ -133,6 +141,12 @@ export class SMTPClient {
     if (!this.transporter) {
       throw new Error('SMTP client not connected');
     }
+    const hasRecipient = Array.isArray(options.to)
+      ? options.to.some(entry => typeof entry === 'string' && entry.trim().length > 0)
+      : typeof options.to === 'string' && options.to.trim().length > 0;
+    if (!hasRecipient) {
+      throw new Error('Recipient address (to) is required to send email');
+    }
 
     try {
       const result = await this.transporter.sendMail(this.createMailOptions(options));
@@ -151,7 +165,10 @@ export class SMTPClient {
     }
   }
 
-  async buildRawMessage(options: EmailOptions, messageId?: string): Promise<Buffer> {
+  async buildRawMessageWithInfo(
+    options: EmailOptions,
+    messageId?: string,
+  ): Promise<RawMessageBuildResult> {
     const streamTransport = nodemailer.createTransport({
       streamTransport: true,
       buffer: true,
@@ -166,10 +183,18 @@ export class SMTPClient {
       if (!Buffer.isBuffer(result.message)) {
         throw new Error('Nodemailer did not return a buffered raw message');
       }
-      return result.message;
+      return {
+        rawMessage: result.message,
+        messageId: result.messageId,
+      };
     } finally {
       streamTransport.close();
     }
+  }
+
+  async buildRawMessage(options: EmailOptions, messageId?: string): Promise<Buffer> {
+    const { rawMessage } = await this.buildRawMessageWithInfo(options, messageId);
+    return rawMessage;
   }
 
   getCurrentUsername(): string | null {

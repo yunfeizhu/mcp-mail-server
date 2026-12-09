@@ -371,6 +371,68 @@ export const MAIL_TOOLS = [
     }),
   },
   {
+    name: 'create_draft',
+    description:
+      'Create and save a MIME draft message to the Drafts mailbox via IMAP APPEND (requesting \\Draft and \\Seen flags, reported as requestedFlags) without sending it over SMTP.',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: withRequiredBody({
+      to: z
+        .string()
+        .min(1)
+        .max(MAX_ADDRESS_LIST_LENGTH)
+        .describe('Recipient addresses, comma-separated (optional for drafts)')
+        .optional(),
+      subject: z
+        .string()
+        .max(MAX_SUBJECT_LENGTH)
+        .describe('Email subject (optional for drafts)')
+        .optional(),
+      text: bodyTextSchema.optional(),
+      html: bodyHtmlSchema.optional(),
+      signature: signatureSchema.optional(),
+      cc: z
+        .string()
+        .min(1)
+        .max(MAX_ADDRESS_LIST_LENGTH)
+        .describe('CC addresses, comma-separated')
+        .optional(),
+      bcc: z
+        .string()
+        .min(1)
+        .max(MAX_ADDRESS_LIST_LENGTH)
+        .describe('BCC addresses, comma-separated')
+        .optional(),
+      attachments: z
+        .array(z.string().min(1).max(MAX_PATH_LENGTH))
+        .max(20)
+        .describe('Absolute paths to local files allowed by MAIL_ALLOWED_ROOTS')
+        .optional(),
+      inReplyTo: z
+        .string()
+        .min(1)
+        .max(MAX_SUBJECT_LENGTH)
+        .describe('Optional Message-ID of the message being replied to')
+        .optional(),
+      references: z
+        .array(z.string().min(1).max(MAX_SUBJECT_LENGTH))
+        .min(1)
+        .max(100)
+        .describe('Optional References header Message-ID list for threaded drafts')
+        .optional(),
+      mailbox: z
+        .string()
+        .min(1)
+        .max(MAX_MAILBOX_LENGTH)
+        .describe('Optional explicit Drafts mailbox name; omit to auto-detect the Drafts mailbox')
+        .optional(),
+    }),
+  },
+  {
     name: 'move_message',
     description:
       'Move an existing mailbox-scoped message to another existing mailbox. If a move, copy, or source-cleanup outcome cannot be confirmed, returns a structured partial error that must be inspected before retrying.',

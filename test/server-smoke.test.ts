@@ -107,7 +107,7 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
     assert.equal(client.getServerVersion()?.version, manifest.version);
     const result = await client.listTools();
     const tools = result.tools as any[];
-    assert.equal(tools.length, 14);
+    assert.equal(tools.length, 15);
 
     const toolNames = tools.map(tool => tool.name);
     assert.deepEqual(toolNames, [
@@ -120,6 +120,7 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
       'send_email',
       'reply_to_email',
       'continue_email_thread',
+      'create_draft',
       'move_message',
       'move_messages',
       'delete_message',
@@ -140,6 +141,7 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
     const sendEmail = tools.find(tool => tool.name === 'send_email');
     const replyToEmail = tools.find(tool => tool.name === 'reply_to_email');
     const continueEmailThread = tools.find(tool => tool.name === 'continue_email_thread');
+    const createDraft = tools.find(tool => tool.name === 'create_draft');
     const saveAttachment = tools.find(tool => tool.name === 'save_attachment');
     assert.ok(searchMessages);
     assert.ok(getMessage);
@@ -151,6 +153,7 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
     assert.ok(sendEmail);
     assert.ok(replyToEmail);
     assert.ok(continueEmailThread);
+    assert.ok(createDraft);
     assert.ok(saveAttachment);
     assert.deepEqual(getMessage.inputSchema.required, ['mailbox', 'uid']);
     assert.deepEqual(deleteMessage.inputSchema.required, ['mailbox', 'uid']);
@@ -190,6 +193,18 @@ test('stdio server initializes and exposes mailbox-scoped message tools', async 
       { required: ['html'] },
     ]);
     assert.deepEqual(replyToEmail.inputSchema.anyOf, [
+      { required: ['text'] },
+      { required: ['html'] },
+    ]);
+    assert.equal(createDraft.annotations.destructiveHint, false);
+    assert.equal(createDraft.annotations.readOnlyHint, false);
+    assert.equal(createDraft.annotations.openWorldHint, true);
+    assert.equal(createDraft.inputSchema.additionalProperties, false);
+    assert.deepEqual(createDraft.inputSchema.anyOf, [
+      { required: ['text'] },
+      { required: ['html'] },
+    ]);
+    assert.deepEqual(createDraft.inputSchema.properties.signature.anyOf, [
       { required: ['text'] },
       { required: ['html'] },
     ]);

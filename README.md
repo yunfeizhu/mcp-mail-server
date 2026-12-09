@@ -207,7 +207,7 @@ Configuration file names and schemas are client-specific; do not assume every cl
 
 ## Tools at a glance
 
-The server exposes 14 tools, with explicit mailbox references for message operations.
+The server exposes 15 tools, with explicit mailbox references for message operations.
 
 | Capability  | Tools                                                                                               |
 | ----------- | --------------------------------------------------------------------------------------------------- |
@@ -215,7 +215,7 @@ The server exposes 14 tools, with explicit mailbox references for message operat
 | Mailboxes   | `list_mailboxes`                                                                                    |
 | Search      | `search_messages`, `find_unreplied_messages`                                                        |
 | Messages    | `get_message`, `get_messages`, `move_message`, `move_messages`, `delete_message`, `delete_messages` |
-| Compose     | `send_email`, `reply_to_email`, `continue_email_thread`                                             |
+| Compose     | `send_email`, `reply_to_email`, `continue_email_thread`, `create_draft`                             |
 | Attachments | Attachment metadata in `get_message`, files through `save_attachment`                               |
 
 <details>
@@ -259,6 +259,7 @@ The server exposes 14 tools, with explicit mailbox references for message operat
 - **send_email**: `to` (string), `subject` (string), `text` (string, optional), `html` (string, optional), `signature` (object, optional: `text` and/or `html`), `cc` (string, optional), `bcc` (string, optional), `attachments` (string[], optional, absolute file paths). At least one of `text` or `html` is required.
 - **reply_to_email**: `mailbox` (string), `originalUid` (number), `uidValidity` (number, optional), `text` (string, optional), `html` (string, optional), `signature` (object, optional: `text` and/or `html`), `replyToAll` (boolean, default: false), `includeOriginal` (boolean, default: true). At least one of `text` or `html` is required.
 - **continue_email_thread**: `subject` (string), `recipient` (string, optional narrowing match), `since` (string, optional), `text` (string, optional), `html` (string, optional), `signature` (object, optional), `replyToAll` (boolean, default: true), and `includeOriginal` (boolean, default: true). Finds the newest exact normalized subject in the detected sent mailbox, requires a Message-ID, then replies to that sent message so recurring reports remain in one thread and carry the complete previous body forward, subject to `MAIL_MAX_BODY_CHARACTERS`.
+- **create_draft**: `to` (string, optional), `subject` (string, optional), `text` (string, optional), `html` (string, optional), `signature` (object, optional: `text` and/or `html`), `cc` (string, optional), `bcc` (string, optional), `attachments` (string[], optional, absolute file paths), `inReplyTo` (string, optional), `references` (string[], optional), `mailbox` (string, optional explicit Drafts folder). At least one of `text` or `html` is required. Builds a MIME draft offline (preserving clean semantic HTML without wrapper styles, deriving a `text/plain` alternative for HTML-only drafts when extractable text or image `alt` text is present and omitting `text/plain` otherwise) and saves it via IMAP `APPEND` requesting `\\Draft` and `\\Seen` (returned as `requestedFlags`, since server ACLs determine final stored flags) without requiring an SMTP connection.
 
 Natural-language example for a recurring report:
 
