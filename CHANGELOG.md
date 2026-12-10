@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.2.0](https://github.com/yunfeizhu/mcp-mail-server/compare/v2.1.3...v2.2.0) (2026-12-10)
+
+### Features
+
+- add create_draft tool for saving IMAP drafts ([8ae80f1](https://github.com/yunfeizhu/mcp-mail-server/commit/8ae80f105edff3ad9c57901f2b02a7a069ce36a1))
+
+### Bug Fixes
+
+- preserve Unicode bodies and detect special-use mailboxes ([9ed5f83](https://github.com/yunfeizhu/mcp-mail-server/commit/9ed5f83945f99cae07c0358357394483a156bb79))
+
 ## [2.1.3](https://github.com/yunfeizhu/mcp-mail-server/compare/v2.1.2...v2.1.3) (2026-11-13)
 
 ### Bug Fixes
