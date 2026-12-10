@@ -49,33 +49,39 @@ No `NPM_TOKEN` or `NODE_AUTH_TOKEN` secret is needed. The publish job uses GitHu
 
 ## Prepare a release
 
-1. Merge ordinary code PRs with [Conventional Commit](https://www.conventionalcommits.org/) messages: `fix:` means a patch, `feat:` a minor release, and `!` or a `BREAKING CHANGE:` footer a major release. Use the same convention for squash-merge titles. Documentation/CI-only commits do not independently require a release.
-2. **Prepare release** creates or refreshes one draft release PR. Release Please updates `package.json`, `package-lock.json`, `CHANGELOG.md`, and `.release-please-manifest.json`. Our trusted `main` script reads that PR as data and synchronizes `CHANGELOG.zh.md`, `README.md`, and `README-zh.md` in an atomic, non-force-pushed documentation commit.
-3. Maintain the reviewed Chinese release description in `release-notes/X.Y.Z.zh.md` on `main` as described below. Missing, untranslated, or stale notes leave the release PR in draft instead of copying English descriptions into Chinese files.
-4. The workflow explicitly dispatches the read-only CI workflow for the release branch, waits for the exact final commit to pass, and only then marks the PR ready for review. Failures and concurrent head changes leave it in draft. Review the version and notes; merge the release PR **when you decide to publish**. Leaving it open does not release anything.
-5. The next `main` run creates the version tag and GitHub Release, verifies the tag's commit, and explicitly dispatches npm publishing from that tag. Watch both **Prepare release** and **Publish to npm** in Actions. Only the publish job has npm OIDC permission.
+1. Merge code PRs using [Conventional Commits](https://www.conventionalcommits.org/): `fix:` produces a patch, `feat:` a minor release, and `!` or `BREAKING CHANGE:` a major release. Documentation/CI-only changes do not independently require a release.
+2. **Prepare release** creates or refreshes one draft release PR. Release Please updates the versions, lockfile, manifest, and raw English change list. Trusted `main` scripts snapshot existing bilingual notes before the release branch is rebuilt.
+3. For new or changed input, a model uses that change list and the associated merged PR titles/descriptions to draft English and Simplified Chinese release notes. Both sources, both changelogs, and both README release summaries are updated in one atomic, non-force-pushed commit. No preliminary Chinese-notes PR is required.
+4. The workflow explicitly dispatches read-only CI for the final release commit. After it passes, the bilingual notes are copied into the release PR description and the PR becomes ready for review. Model, formatting, validation, or CI failures and concurrent head changes leave it in draft.
+5. Review the final notes, version, and checks. Merge the release PR **only when you decide to publish**. The next `main` run creates the tag and bilingual GitHub Release, then dispatches npm publishing from the verified tag. Leaving the release PR open does not publish anything.
 
-GitHub does not reliably start follow-up workflows for pushes made with `GITHUB_TOKEN`; the explicit CI and publish dispatches avoid needing a personal access token. Chinese descriptions come from reviewed versioned Markdown, not from category-heading replacement or an external translation service. Existing handwritten release history and previous generated entries are retained. README synchronization updates release summaries, not feature documentation or usage examples; update those in the relevant code PR.
+Explicit CI and publication dispatches avoid relying on `GITHUB_TOKEN` pushes to start follow-up workflows. Only the independent npm publish job has OIDC permission. README synchronization updates version summaries, not feature documentation or usage examples; update those with the relevant code PR. Handwritten history and previous releases remain intact.
 
-You do not need to edit versions, copy release descriptions into multiple files, or create tags manually. Chinese prose still requires maintainer review. Runtime and smoke-test versions are read from `package.json`. To refresh a draft after adding Chinese notes or resolving a workflow failure, run **Actions → Prepare release → Run workflow** on `main`, or use `gh workflow run release-please.yml --ref main`.
+### One-time model configuration
 
-### Maintain Chinese release notes
+Under **Settings → Secrets and variables → Actions**, configure:
 
-From a checkout containing the pending release's English `CHANGELOG.md`, print a template:
+| Type              | Name                     | Value                                                                                   |
+| ----------------- | ------------------------ | --------------------------------------------------------------------------------------- |
+| Secret            | `RELEASE_NOTES_API_KEY`  | An existing DeepSeek API key; never commit it to source or notes                        |
+| Optional variable | `RELEASE_NOTES_BASE_URL` | Defaults to `https://api.deepseek.com`; another OpenAI-compatible Base URL is supported |
+| Optional variable | `RELEASE_NOTES_MODEL`    | Defaults to `deepseek-flash`; override with a model supported by your endpoint          |
 
-```bash
-npm run --silent release:notes:zh -- 2.1.2
-```
+The client uses Chat Completions with JSON output, without an additional SDK. Calls are billed to the existing provider account. Only the trusted `main` release-preparation step receives the model secret; PR CI, preview packages, the mail server runtime, and npm publishing do not. Model input contains public change-list and merged-PR text, without GitHub write tokens, mailbox credentials, or tool execution. Provider error response bodies are not logged.
 
-An optional second argument selects another English changelog path. This command prints to stdout and never overwrites a translation. Copy the output into `release-notes/2.1.2.zh.md`, translate the descriptions, and submit that source file through an ordinary PR targeting `main`. Keeping the source on `main` ensures it survives Release Please rebuilding its release branch. Do not maintain the two generated Chinese sections separately.
+Missing configuration, unavailable APIs, truncated output, or invalid notes keep the PR in draft; English is never silently substituted for Chinese and no PR is automatically merged. After configuration, run **Actions → Prepare release → Run workflow** on `main`, or `gh workflow run release-please.yml --ref main`.
 
-Keep the first-line `release-source-sha256` marker. It binds the translation to the version and the complete current English notes, including links. Formatting-only bullet/line-ending differences and release dates do not invalidate it. If new releasable commits change the English notes, the workflow stops in draft: review and update the Chinese description before copying the new template's marker. Never update only the marker to bypass translation review.
+### Review and edit generated notes
 
-Maintainers must review each release-note item to confirm that its prose is Chinese and its translation is accurate; protocol names, code snippets, and URLs may remain unchanged. The automatic check performs basic Markdown cleanup and only requires at least one Han character per list item. It does not identify the language or assess translation quality: Japanese containing Kanji and English mixed with a few Han characters can also pass. Passing this check does not replace maintainer review.
+The release PR contains `release-notes/X.Y.Z.json` as the bilingual draft cache and `release-notes/X.Y.Z.zh.md` as the localized source. Source fingerprints bind Chinese text to its English input; they **do not certify human approval**. Structural checks cover entries, links, and basic Han-character presence, not translation accuracy or the truth of every model-generated claim.
 
-The reviewed source is synchronized to both `CHANGELOG.zh.md` and `README-zh.md` without overwriting the original prose. Release verification checks their content, matching source markers, and consistency with that source. From `2.1.2` onward, the source file and both source markers are required; releases through `2.1.1` remain supported without them.
+Unchanged input reuses existing notes without another model call. Workflow retries, release-date changes, and harmless bullet formatting do not require retranslating. New releasable commits change the input and regenerate both drafts. Before rebuilding the branch, snapshots are persisted as Actions artifacts for 90 days. Failed runs can restore them only from trusted runs of the canonical repository's same `main` workflow, preserving edited English and Chinese. A declared recovery artifact with missing or corrupt contents stops the workflow before rebuilding.
 
-The initial manifest starts at the already published `2.1.0`, with a bootstrap commit at its release preparation. This prevents the first automated release from repeating the project's entire history. The previously merged reply-subject fix is therefore eligible for the next patch release; merging this CI setup PR does not itself publish a version.
+PR context is selected within the serialized request budget without truncating the complete English change list. Model output cannot contain code fences, missing entries, or extra links. Maintainer-added Chinese links stay in the Markdown source rather than the strictly validated model cache. The combined PR body is checked against GitHub's length limit before writing documents. CI runs a checksum-pinned actionlint version over every workflow, covering Actions context rules that Node tests cannot validate.
+
+To correct Chinese, edit the release PR's `release-notes/X.Y.Z.zh.md` body, retain its first-line source marker, and refresh **Prepare release**. Edits matching the current English source are preserved and synchronized. To correct English, edit the JSON cache's `english` body; refreshing unchanged input preserves that English draft and regenerates Chinese. Maintainers still review the complete final PR.
+
+Existing manually maintained translations matching their English source remain supported without requiring model calls. `npm run --silent release:notes:zh -- X.Y.Z [English changelog path]` remains a manual template-printing fallback; it neither overwrites files nor translates prose. Do not separately edit the generated README summaries or Chinese changelog sections.
 
 ## Retry a failed publish
 

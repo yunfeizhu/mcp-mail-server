@@ -36,7 +36,7 @@ export function normalizeReleaseBody(body: string): string {
 }
 
 /** Extract the newest English release and bind translations to its version and complete description. */
-function englishRelease(version: string, changelog: string) {
+export function englishRelease(version: string, changelog: string) {
   chineseReleaseNotesPath(version);
   const heading = /^## \[(\d+\.\d+\.\d+)\](?:\([^\n]*\))?[^\n]*(\d{4}-\d{2}-\d{2})[^\n]*$/m.exec(
     changelog,
@@ -53,7 +53,21 @@ function englishRelease(version: string, changelog: string) {
   const fingerprint = createHash('sha256')
     .update(version + '\n' + normalizeReleaseBody(body))
     .digest('hex');
-  return { body, date: heading[2], fingerprint };
+  const start = heading.index + heading[0].length;
+  const end = nextHeading < 0 ? changelog.length : start + nextHeading;
+  return { body, date: heading[2], fingerprint, start, end };
+}
+
+/** Replace only the newest release body, retaining its version, date, and older history. */
+export function replaceEnglishReleaseBody(
+  version: string,
+  changelog: string,
+  body: string,
+): string {
+  const release = englishRelease(version, changelog);
+  return (
+    changelog.slice(0, release.start) + '\n\n' + body.trim() + '\n\n' + changelog.slice(release.end)
+  );
 }
 
 /**

@@ -1,13 +1,25 @@
 import assert from 'node:assert/strict';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import {
   chineseReleaseNotesPath,
+  englishRelease,
+  readChineseReleaseNotes,
   synchronizeReleaseDocuments,
   type ReleaseDocuments,
 } from './release-notes';
 import { verifyReleaseMetadata } from './verify-release';
+import {
+  bilingualNotesPath,
+  createNotesGenerator,
+  resolveReleaseNotes,
+  mergeNotesSnapshots,
+  parseNotesSnapshot,
+  type NotesGenerator,
+  type NotesSnapshot,
+} from './generate-release-notes';
 
 const repository = 'yunfeizhu/mcp-mail-server';
 const root = `/repos/${repository}`;
@@ -19,15 +31,67 @@ export type GitHubRequest = (
   body?: unknown,
 ) => Promise<unknown>;
 
+export class GitHubResponseError extends Error {
+  constructor(
+    readonly status: number,
+    method: string,
+    route: string,
+  ) {
+    super(`GitHub ${method} ${route} failed (${status}); check Actions permissions and logs`);
+  }
+}
+
 interface PullRequest {
   number: number;
   node_id: string;
   state: string;
   draft: boolean;
+  body?: string;
   user: { login: string };
   labels: { name: string }[];
-  base: { ref: string; repo: { full_name: string } };
+  base: { ref: string; sha?: string; repo: { full_name: string } };
   head: { ref: string; sha: string; repo: { full_name: string } };
+}
+
+interface PreparedRelease {
+  sha: string;
+  notes?: { version: string; changelog: string; chinese: string };
+}
+
+/** Keep Release Please's parseable envelope while showing both generated languages for review and GitHub Release. */
+export function renderReleasePullRequestBody(
+  body: string,
+  notes: NonNullable<PreparedRelease['notes']>,
+): string {
+  const divider = '\n---\n';
+  const start = body.indexOf(divider);
+  const end = body.indexOf(
+    '\n---\nThis PR was generated with [Release Please](',
+    start + divider.length,
+  );
+  assert.ok(
+    start >= 0 && end > start,
+    'Unexpected Release Please PR body; do not overwrite human text',
+  );
+  const release = englishRelease(notes.version, notes.changelog);
+  const heading = notes.changelog.match(/^## .+$/m)![0];
+  const english = release.body.replace(/^### /gm, '#### ');
+  const chinese = notes.chinese.replace(/^### /gm, '#### ');
+  const rendered =
+    body.slice(0, start + divider.length) +
+    '\n' +
+    heading +
+    '\n\n### English\n\n' +
+    english +
+    '\n\n### 简体中文\n\n' +
+    chinese +
+    '\n' +
+    body.slice(end);
+  assert.ok(
+    Array.from(rendered).length <= 65_536,
+    'Release PR body exceeds GitHub character limit',
+  );
+  return rendered;
 }
 
 interface WorkflowRun {
@@ -85,7 +149,11 @@ async function setDraft(api: GitHubRequest, pr: PullRequest, draft: boolean): Pr
   });
 }
 
-export async function draftExistingReleasePullRequest(api: GitHubRequest): Promise<void> {
+export async function draftExistingReleasePullRequest(
+  api: GitHubRequest,
+  cacheNotes = false,
+  recovered?: NotesSnapshot,
+): Promise<NotesSnapshot | undefined> {
   const prs = await request<{ number: number }[]>(
     api,
     `${root}/pulls?state=open&base=main&head=yunfeizhu%3A${releaseBranch}&per_page=100`,
@@ -96,7 +164,74 @@ export async function draftExistingReleasePullRequest(api: GitHubRequest): Promi
     if (!pr.draft) {
       await setDraft(api, pr, true);
     }
+    if (cacheNotes) {
+      const manifest = JSON.parse(await readAtCommit(api, 'package.json', pr.head.sha)) as {
+        version: string;
+      };
+      const version = manifest.version;
+      const [cache, chinese, baseCache, baseChinese] = await Promise.all([
+        readOptionalAtCommit(api, bilingualNotesPath(version), pr.head.sha),
+        readOptionalAtCommit(api, chineseReleaseNotesPath(version), pr.head.sha),
+        pr.base.sha
+          ? readOptionalAtCommit(api, bilingualNotesPath(version), pr.base.sha)
+          : undefined,
+        pr.base.sha
+          ? readOptionalAtCommit(api, chineseReleaseNotesPath(version), pr.base.sha)
+          : undefined,
+      ]);
+      return mergeNotesSnapshots({ version, cache, chinese }, recovered, {
+        version,
+        cache: baseCache,
+        chinese: baseChinese,
+      });
+    }
   }
+}
+
+/** Recover snapshots only from this canonical workflow's trusted main runs, including earlier rerun attempts. */
+export async function findNotesSnapshotArtifact(
+  api: GitHubRequest,
+  currentRun: number,
+): Promise<{ runId: number; name: string } | undefined> {
+  assert.ok(Number.isSafeInteger(currentRun) && currentRun > 0, 'Invalid current workflow run');
+  const { workflow_runs: runs } = await request<{
+    workflow_runs: Array<
+      WorkflowRun & {
+        path?: string;
+        head_repository?: { full_name: string };
+      }
+    >;
+  }>(api, `${root}/actions/workflows/release-please.yml/runs?branch=main&per_page=30`);
+  for (const run of runs) {
+    if (
+      !Number.isSafeInteger(run.id) ||
+      run.id <= 0 ||
+      run.head_branch !== 'main' ||
+      !['push', 'workflow_dispatch'].includes(run.event) ||
+      run.path !== '.github/workflows/release-please.yml' ||
+      run.head_repository?.full_name !== repository ||
+      (run.id !== currentRun && run.status !== 'completed')
+    )
+      continue;
+    const { artifacts } = await request<{
+      artifacts: Array<{
+        id: number;
+        name: string;
+        expired: boolean;
+        size_in_bytes: number;
+      }>;
+    }>(api, `${root}/actions/runs/${run.id}/artifacts?per_page=100`);
+    const artifact = artifacts
+      .filter(
+        item =>
+          !item.expired &&
+          item.size_in_bytes <= 1_000_000 &&
+          /^release-notes-snapshot-\d+$/.test(item.name),
+      )
+      .sort((a, b) => b.id - a.id)[0];
+    if (artifact) return { runId: run.id, name: artifact.name };
+  }
+  return undefined;
 }
 
 async function readAtCommit(api: GitHubRequest, filename: string, sha: string): Promise<string> {
@@ -108,11 +243,77 @@ async function readAtCommit(api: GitHubRequest, filename: string, sha: string): 
     file.type === 'file' && file.encoding === 'base64',
     `Cannot read release file ${filename}`,
   );
+  assert.ok(file.content.length <= 2_000_000, `Release file ${filename} is too large`);
   return Buffer.from(file.content, 'base64').toString('utf8');
 }
 
-/** Read immutable release data, require reviewed Chinese notes, and atomically update generated documents. */
-async function synchronizePullRequest(api: GitHubRequest, pr: PullRequest): Promise<string> {
+async function readOptionalAtCommit(
+  api: GitHubRequest,
+  filename: string,
+  sha: string,
+): Promise<string | undefined> {
+  try {
+    return await readAtCommit(api, filename, sha);
+  } catch (error) {
+    if (error instanceof GitHubResponseError && error.status === 404) return undefined;
+    throw error;
+  }
+}
+
+/** Read public merged PR descriptions as data; no release-branch code is executed. */
+export async function releaseNotesContext(api: GitHubRequest, english: string): Promise<unknown[]> {
+  const commits = [
+    ...new Set(
+      [
+        ...english.matchAll(
+          /https:\/\/github\.com\/yunfeizhu\/mcp-mail-server\/commit\/([a-f0-9]{40})\b/g,
+        ),
+      ].map(match => match[1]),
+    ),
+  ];
+  const numbers = new Set(
+    [...english.matchAll(/https:\/\/github\.com\/yunfeizhu\/mcp-mail-server\/pull\/(\d+)\b/g)].map(
+      match => Number(match[1]),
+    ),
+  );
+  const prs: Array<{
+    number: number;
+    title: string;
+    body: string;
+    merged_at?: string;
+    base?: { ref: string; repo?: { full_name: string } };
+  }> = [];
+  for (const sha of commits.slice(0, 50)) {
+    prs.push(...(await request<typeof prs>(api, `${root}/commits/${sha}/pulls`)));
+  }
+  for (const number of [...numbers].slice(0, Math.max(0, 50 - commits.length))) {
+    assert.ok(Number.isSafeInteger(number) && number > 0, 'Invalid source PR number');
+    prs.push(await request<(typeof prs)[number]>(api, `${root}/pulls/${number}`));
+  }
+  return [
+    ...new Map(
+      prs
+        .filter(
+          pr => pr.merged_at && pr.base?.ref === 'main' && pr.base.repo?.full_name === repository,
+        )
+        .map(pr => [
+          pr.number,
+          {
+            number: pr.number,
+            title: pr.title.slice(0, 500),
+            body: (pr.body || '').slice(0, 4000),
+          },
+        ]),
+    ).values(),
+  ];
+}
+
+/** Generate or reuse bilingual drafts and atomically synchronize every release document. */
+async function synchronizePullRequest(
+  api: GitHubRequest,
+  pr: PullRequest,
+  options: { generateNotes?: NotesGenerator; notesSnapshot?: NotesSnapshot },
+): Promise<PreparedRelease> {
   const filenames = [
     'package.json',
     'package-lock.json',
@@ -127,17 +328,35 @@ async function synchronizePullRequest(api: GitHubRequest, pr: PullRequest): Prom
   const manifest = JSON.parse(packageText) as { name: string; version: string; private?: boolean };
   const lockfile = JSON.parse(lockText);
   const chineseNotesPath = chineseReleaseNotesPath(manifest.version);
-  let chineseNotes: string;
-  try {
-    chineseNotes = await readAtCommit(api, chineseNotesPath, pr.head.sha);
-  } catch (error) {
-    throw new Error(
-      `Cannot load ${chineseNotesPath} at release PR #${pr.number} head ${pr.head.sha}. Add reviewed Chinese notes on main and refresh Prepare release; the PR stays in draft.`,
-      { cause: error },
-    );
-  }
+  const cachePath = bilingualNotesPath(manifest.version);
+  const [currentChinese, currentCache] = await Promise.all([
+    readOptionalAtCommit(api, chineseNotesPath, pr.head.sha),
+    readOptionalAtCommit(api, cachePath, pr.head.sha),
+  ]);
+  const previous =
+    options.notesSnapshot?.version === manifest.version ? options.notesSnapshot : undefined;
+  const resolved = await resolveReleaseNotes(
+    manifest.version,
+    changelog,
+    [previous?.chinese, ...(previous?.chineseAlternatives ?? []), currentChinese].filter(
+      (item): item is string => item !== undefined,
+    ),
+    previous?.cache ?? currentCache,
+    options.generateNotes
+      ? async input =>
+          options.generateNotes!({
+            ...input,
+            context: await releaseNotesContext(api, input.english),
+          })
+      : undefined,
+  );
+  const chineseNotes = resolved.chinese;
   const documents: ReleaseDocuments = { changelog, chineseChangelog, readme, chineseReadme };
-  const updated = await synchronizeReleaseDocuments(manifest.version, documents, chineseNotes);
+  const updated = await synchronizeReleaseDocuments(
+    manifest.version,
+    { ...documents, changelog: resolved.changelog },
+    chineseNotes,
+  );
   verifyReleaseMetadata(
     `v${manifest.version}`,
     manifest,
@@ -151,17 +370,29 @@ async function synchronizePullRequest(api: GitHubRequest, pr: PullRequest): Prom
       chineseNotes,
     },
   );
+  const notes = {
+    version: manifest.version,
+    changelog: updated.changelog,
+    chinese: readChineseReleaseNotes(manifest.version, updated.changelog, chineseNotes),
+  };
+  // Validate the complete description before any document write or CI dispatch.
+  renderReleasePullRequestBody(pr.body ?? '', notes);
   const paths: Record<keyof ReleaseDocuments, string> = {
     changelog: 'CHANGELOG.md',
     chineseChangelog: 'CHANGELOG.zh.md',
     readme: 'README.md',
     chineseReadme: 'README-zh.md',
   };
-  const changes = (Object.keys(paths) as (keyof ReleaseDocuments)[]).filter(
-    key => updated[key] !== documents[key],
-  );
+  const changes = (Object.keys(paths) as (keyof ReleaseDocuments)[])
+    .filter(key => updated[key] !== documents[key])
+    .map(key => ({ path: paths[key], content: updated[key] }));
+  if (chineseNotes !== currentChinese)
+    changes.push({ path: chineseNotesPath, content: chineseNotes });
+  if (resolved.cache !== undefined && resolved.cache !== currentCache) {
+    changes.push({ path: cachePath, content: resolved.cache });
+  }
   if (!changes.length) {
-    return pr.head.sha;
+    return { sha: pr.head.sha, notes };
   }
   const current = await getReleasePullRequest(api, pr.number);
   assert.equal(current.head.sha, pr.head.sha, 'Release PR changed during documentation generation');
@@ -170,12 +401,12 @@ async function synchronizePullRequest(api: GitHubRequest, pr: PullRequest): Prom
     `${root}/git/commits/${pr.head.sha}`,
   );
   const tree = [];
-  for (const key of changes) {
+  for (const change of changes) {
     const blob = await request<{ sha: string }>(api, `${root}/git/blobs`, 'POST', {
-      content: updated[key],
+      content: change.content,
       encoding: 'utf-8',
     });
-    tree.push({ path: paths[key], mode: '100644', type: 'blob', sha: blob.sha });
+    tree.push({ path: change.path, mode: '100644', type: 'blob', sha: blob.sha });
   }
   const nextTree = await request<{ sha: string }>(api, `${root}/git/trees`, 'POST', {
     base_tree: parent.tree.sha,
@@ -191,19 +422,25 @@ async function synchronizePullRequest(api: GitHubRequest, pr: PullRequest): Prom
     sha: commit.sha,
     force: false,
   });
-  return commit.sha;
+  return { sha: commit.sha, notes };
 }
 
 export async function completeReleasePullRequest(
   api: GitHubRequest,
   number: number,
-  options: { sleep?: (milliseconds: number) => Promise<unknown>; attempts?: number } = {},
+  options: {
+    sleep?: (milliseconds: number) => Promise<unknown>;
+    attempts?: number;
+    generateNotes?: NotesGenerator;
+    notesSnapshot?: NotesSnapshot;
+  } = {},
 ): Promise<void> {
   const pr = await getReleasePullRequest(api, number);
   if (!pr.draft) {
     await setDraft(api, pr, true);
   }
-  const sha = await synchronizePullRequest(api, pr);
+  const prepared = await synchronizePullRequest(api, pr, options);
+  const sha = prepared.sha;
   const runsRoute = `${root}/actions/workflows/ci.yml/runs?event=workflow_dispatch&branch=${releaseBranch}&head_sha=${sha}&per_page=100`;
   const previous = await request<{ workflow_runs: WorkflowRun[] }>(api, runsRoute);
   const previousIds = new Set(previous.workflow_runs.map(run => run.id));
@@ -221,8 +458,20 @@ export async function completeReleasePullRequest(
     );
     if (run?.status === 'completed') {
       assert.equal(run.conclusion, 'success', `Release CI did not pass: ${run.html_url}`);
-      const current = await getReleasePullRequest(api, number);
+      let current = await getReleasePullRequest(api, number);
       assert.equal(current.head.sha, sha, 'Release PR changed after CI; leave it in draft');
+      if (prepared.notes) {
+        const body = renderReleasePullRequestBody(current.body ?? '', prepared.notes);
+        if (body !== current.body) {
+          await request(api, `${root}/pulls/${number}`, 'PATCH', { body });
+          current = await getReleasePullRequest(api, number);
+          assert.equal(
+            current.head.sha,
+            sha,
+            'Release PR changed before readiness; leave it in draft',
+          );
+        }
+      }
       await setDraft(api, current, false);
       console.log(`Release PR #${number} is ready; CI passed for ${sha}: ${run.html_url}`);
       return;
@@ -274,9 +523,7 @@ export function createGitHubRequest(token: string): GitHubRequest {
       signal: AbortSignal.timeout(30_000),
     });
     if (!response.ok) {
-      throw new Error(
-        `GitHub ${method} ${route} failed (${response.status}); check Actions permissions and logs`,
-      );
+      throw new GitHubResponseError(response.status, method, route);
     }
     return response.status === 204 ? undefined : response.json();
   };
@@ -290,8 +537,23 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   );
   assert.equal(process.env.GITHUB_REF, 'refs/heads/main', 'Run release automation only from main');
   const api = createGitHubRequest(process.env.GH_TOKEN ?? '');
-  if (process.argv[2] === '--draft') {
-    await draftExistingReleasePullRequest(api);
+  const cachePath = process.env.RELEASE_NOTES_CACHE_PATH;
+  if (process.argv[2] === '--snapshot-run') {
+    const artifact = await findNotesSnapshotArtifact(api, Number(process.env.GITHUB_RUN_ID));
+    assert.ok(process.env.GITHUB_OUTPUT, 'GITHUB_OUTPUT is required');
+    await appendFile(
+      process.env.GITHUB_OUTPUT,
+      `run_id=${artifact?.runId ?? ''}\nartifact_name=${artifact?.name ?? ''}\n`,
+    );
+  } else if (process.argv[2] === '--draft') {
+    let restored: NotesSnapshot | undefined;
+    if (process.env.RELEASE_NOTES_RESTORED_CACHE_PATH) {
+      restored = parseNotesSnapshot(
+        await readFile(process.env.RELEASE_NOTES_RESTORED_CACHE_PATH, 'utf8'),
+      );
+    }
+    const snapshot = await draftExistingReleasePullRequest(api, Boolean(cachePath), restored);
+    if (cachePath) await writeFile(cachePath, JSON.stringify(snapshot ?? null), { mode: 0o600 });
   } else {
     if (process.env.RELEASE_CREATED === 'true') {
       await dispatchNpmPublication(
@@ -305,8 +567,22 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       Array.isArray(prs) && prs.length <= 1,
       'Expected at most one root-package release PR',
     );
+    const snapshotText = prs.length && cachePath ? await readFile(cachePath, 'utf8') : 'null';
+    const notesSnapshot = parseNotesSnapshot(snapshotText);
+    const apiKey = process.env.RELEASE_NOTES_API_KEY;
+    const generateNotes: NotesGenerator | undefined = apiKey
+      ? input =>
+          createNotesGenerator({
+            apiKey,
+            baseUrl: process.env.RELEASE_NOTES_BASE_URL,
+            model: process.env.RELEASE_NOTES_MODEL,
+          })(input)
+      : undefined;
     for (const pr of prs) {
-      await completeReleasePullRequest(api, pr.number);
+      await completeReleasePullRequest(api, pr.number, {
+        generateNotes,
+        notesSnapshot: notesSnapshot ?? undefined,
+      });
     }
   }
 }
