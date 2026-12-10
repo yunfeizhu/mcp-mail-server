@@ -33,6 +33,7 @@ export type NotesGenerator = (input: NotesInput) => Promise<BilingualNotes>;
 export interface NotesCache extends BilingualNotes {
   version: string;
   inputFingerprint: string;
+  chineseInputFingerprint?: string;
 }
 
 export interface NotesSnapshot {
@@ -124,8 +125,12 @@ function links(body: string): string[] {
   return [...new Set([...body.matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]))].sort();
 }
 
-/** Screen generated prose structurally; the release PR remains the human accuracy review. */
-export function validateBilingualNotes(source: string, value: unknown): BilingualNotes {
+/** Validate cache safety before translation; require full alignment for new model output. */
+export function validateBilingualNotes(
+  source: string,
+  value: unknown,
+  stage: 'existing' | 'cache' | 'generated' = 'existing',
+): BilingualNotes {
   assert.ok(value && typeof value === 'object', 'Model must return a bilingual JSON object');
   const notes = value as BilingualNotes;
   const expectedItems = source.match(/^[-*] /gm)?.length ?? 0;
@@ -150,7 +155,9 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
       }),
       'Generated notes cannot contain control characters',
     );
-    order[language] = releaseNoteSourceOrder(source, body);
+    // Cached Chinese may describe the previous English draft and need regeneration.
+    if (stage !== 'cache' || language === 'english')
+      order[language] = releaseNoteSourceOrder(source, body);
     areas[language] = parseReleaseNoteChanges(body).map(
       change => /^`([^`]+)`[:：]\s/.exec(change.source)?.[1] ?? null,
     );
@@ -160,19 +167,29 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
       'Generated notes must preserve exactly the source links',
     );
   }
-  assert.deepEqual(
-    order.english,
-    order.chinese,
-    'Both languages must cover the same atomic changes',
-  );
-  for (const [index, area] of areas.english!.entries()) {
-    const translated = areas.chinese![index];
-    // Earlier free-form caches did not require an area prefix in both languages.
-    if (area !== null && translated !== null)
-      assert.equal(area, translated, 'Both languages must retain matching item areas');
-  }
   assert.match(notes.english, /[a-z]{2,}/i, 'English release body must contain English prose');
   assertChineseReleaseBody(notes.chinese, 'Generated Chinese notes');
+  if (stage !== 'cache') {
+    assert.deepEqual(
+      order.english,
+      order.chinese,
+      'Both languages must cover the same atomic changes',
+    );
+    if (stage === 'generated') {
+      assert.deepEqual(
+        areas.english,
+        areas.chinese,
+        'Both languages must retain matching item areas',
+      );
+    } else {
+      for (const [index, area] of areas.english!.entries()) {
+        const translated = areas.chinese![index];
+        // Earlier free-form caches did not require an area prefix in both languages.
+        if (area !== null && translated !== null)
+          assert.equal(area, translated, 'Both languages must retain matching item areas');
+      }
+    }
+  }
   return { english: notes.english.trim(), chinese: notes.chinese.trim() };
 }
 
@@ -186,11 +203,18 @@ export async function resolveReleaseNotes(
 ): Promise<{ changelog: string; chinese: string; cache?: string }> {
   const input = englishRelease(version, changelog);
   let cache: NotesCache | undefined;
+  let reusableChinese = false;
   if (cacheText) {
     assert.ok(cacheText.length <= maxCacheLength, 'Release notes cache is too large');
     const candidate = JSON.parse(cacheText) as NotesCache;
     assert.equal(candidate.version, version, 'Cached release version must match');
     assert.match(candidate.inputFingerprint, /^[a-f0-9]{64}$/, 'Invalid cached input fingerprint');
+    if (candidate.chineseInputFingerprint !== undefined)
+      assert.match(
+        candidate.chineseInputFingerprint,
+        /^[a-f0-9]{64}$/,
+        'Invalid cached Chinese input fingerprint',
+      );
     if (
       candidate.inputFingerprint === input.fingerprint ||
       normalizeReleaseBody(candidate.english) === normalizeReleaseBody(input.body)
@@ -198,14 +222,28 @@ export async function resolveReleaseNotes(
       cache = {
         version,
         inputFingerprint: candidate.inputFingerprint,
-        ...validateBilingualNotes(input.body, candidate),
+        ...(candidate.chineseInputFingerprint === undefined
+          ? {}
+          : { chineseInputFingerprint: candidate.chineseInputFingerprint }),
+        ...validateBilingualNotes(input.body, candidate, 'cache'),
       };
+      try {
+        validateBilingualNotes(cache.english, cache);
+        reusableChinese = true;
+      } catch {
+        // Keep the reviewed English, but refresh Chinese before restoring it from cache.
+      }
     }
   }
 
   let targetChangelog = cache
     ? replaceEnglishReleaseBody(version, changelog, cache.english)
     : changelog;
+  if (
+    cache?.chineseInputFingerprint &&
+    cache.chineseInputFingerprint !== englishRelease(version, targetChangelog).fingerprint
+  )
+    reusableChinese = false;
   const candidates = typeof chinese === 'string' ? [chinese] : (chinese ?? []);
   for (const candidate of candidates) {
     try {
@@ -219,7 +257,7 @@ export async function resolveReleaseNotes(
       // Changed input or edited English needs a fresh, matching Chinese draft.
     }
   }
-  if (!candidates.length && cache) {
+  if (!candidates.length && cache && reusableChinese) {
     return {
       changelog: targetChangelog,
       chinese: createChineseReleaseNotes(version, targetChangelog, cache.chinese),
@@ -240,14 +278,19 @@ export async function resolveReleaseNotes(
       english: source,
       translateOnly: Boolean(cache),
     }),
+    'generated',
   );
   const formatOptions = await resolveConfig(
     fileURLToPath(new URL('../README.md', import.meta.url)),
   );
-  const generated = validateBilingualNotes(source, {
-    english: (await format(raw.english, { ...formatOptions, parser: 'markdown' })).trim(),
-    chinese: (await format(raw.chinese, { ...formatOptions, parser: 'markdown' })).trim(),
-  });
+  const generated = validateBilingualNotes(
+    source,
+    {
+      english: (await format(raw.english, { ...formatOptions, parser: 'markdown' })).trim(),
+      chinese: (await format(raw.chinese, { ...formatOptions, parser: 'markdown' })).trim(),
+    },
+    'generated',
+  );
   if (cache) {
     assert.equal(
       normalizeReleaseBody(generated.english),
@@ -255,8 +298,13 @@ export async function resolveReleaseNotes(
       'Translation refresh must preserve the existing English draft',
     );
   }
-  cache = { version, inputFingerprint: cache?.inputFingerprint ?? input.fingerprint, ...generated };
   targetChangelog = replaceEnglishReleaseBody(version, changelog, generated.english);
+  cache = {
+    version,
+    inputFingerprint: cache?.inputFingerprint ?? input.fingerprint,
+    chineseInputFingerprint: englishRelease(version, targetChangelog).fingerprint,
+    ...generated,
+  };
   return {
     changelog: targetChangelog,
     chinese: createChineseReleaseNotes(version, targetChangelog, generated.chinese),
@@ -362,6 +410,7 @@ export function createNotesGenerator(
     return validateBilingualNotes(
       input.english,
       input.translateOnly ? notes : formatGeneratedReleaseNotes(input.english, notes),
+      'generated',
     );
   };
 }

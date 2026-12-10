@@ -61,6 +61,10 @@ test('bilingual generation binds Chinese to formatted English while preserving r
     englishRelease('2.2.0', changelog).fingerprint,
   );
   assert.equal(bilingualNotesPath('2.2.0'), 'release-notes/2.2.0.json');
+  assert.equal(
+    JSON.parse(result.cache!).chineseInputFingerprint,
+    englishRelease('2.2.0', result.changelog).fingerprint,
+  );
 });
 
 test('unchanged raw or enhanced English reuses generated drafts and retains localized maintainer edits', async () => {
@@ -162,6 +166,159 @@ test('editing cached English preserves that draft and regenerates its Chinese tr
   assert.equal(readChineseReleaseNotes('2.2.0', result.changelog, result.chinese), chinese);
 });
 
+for (const keepSource of [true, false]) {
+  test(`editing an English area refreshes stale Chinese with localized source ${keepSource}`, async () => {
+    const first = await resolveReleaseNotes(
+      '2.2.0',
+      changelog,
+      undefined,
+      undefined,
+      async () => formattedModelNotes,
+    );
+    const edited = JSON.parse(first.cache!);
+    edited.english = edited.english.replace('`create_draft`:', '`IMAP`:');
+    const chinese = formattedModelNotes.chinese.replace('`create_draft`:', '`IMAP`:');
+    let calls = 0;
+    const result = await resolveReleaseNotes(
+      '2.2.0',
+      changelog,
+      keepSource ? first.chinese : undefined,
+      JSON.stringify(edited),
+      async input => {
+        calls++;
+        assert.equal(input.translateOnly, true);
+        assert.equal(input.english, edited.english);
+        return { english: input.english, chinese };
+      },
+    );
+    assert.equal(calls, 1);
+    assert.equal(JSON.parse(result.cache!).english, edited.english);
+    assert.equal(readChineseReleaseNotes('2.2.0', result.changelog, result.chinese), chinese);
+  });
+}
+
+test('stale cached areas without a Chinese source require translation instead of publishing stale text', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => formattedModelNotes,
+  );
+  const edited = JSON.parse(first.cache!);
+  edited.english = edited.english.replace('`create_draft`:', '`IMAP`:');
+  await assert.rejects(
+    resolveReleaseNotes('2.2.0', changelog, undefined, JSON.stringify(edited)),
+    /RELEASE_NOTES_API_KEY/,
+  );
+});
+
+test('new translation responses cannot omit an existing English area', async () => {
+  const missingArea = formattedModelNotes.chinese.replace('`create_draft`: ', '');
+  const generator = createNotesGenerator({ apiKey: 'test' }, async () =>
+    completion(JSON.stringify({ english: formattedModelNotes.english, chinese: missingArea })),
+  );
+  await assert.rejects(
+    generator({ version: '2.2.0', english: formattedModelNotes.english, translateOnly: true }),
+    /matching item areas/,
+  );
+});
+
+test('resolver enforces matching areas even for an injected translation generator', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => formattedModelNotes,
+  );
+  let calls = 0;
+  await assert.rejects(
+    resolveReleaseNotes(
+      '2.2.0',
+      changelog,
+      first.chinese.replace('sha256: ', 'sha256: 0'),
+      first.cache,
+      async input => {
+        calls++;
+        return {
+          english: input.english,
+          chinese: formattedModelNotes.chinese.replace('`create_draft`: ', ''),
+        };
+      },
+    ),
+    /matching item areas/,
+  );
+  assert.equal(calls, 1);
+});
+
+test('legacy free-form caches can still restore Chinese without newly required area prefixes', async () => {
+  const legacy = {
+    version: '2.2.0',
+    inputFingerprint: englishRelease('2.2.0', changelog).fingerprint,
+    english: formattedModelNotes.english,
+    chinese: formattedModelNotes.chinese.replace('`create_draft`: ', ''),
+  };
+  const result = await resolveReleaseNotes('2.2.0', changelog, undefined, JSON.stringify(legacy));
+  assert.equal(readChineseReleaseNotes('2.2.0', result.changelog, result.chinese), legacy.chinese);
+});
+
+test('English prose edits invalidate cached translation provenance even without a Chinese file', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => formattedModelNotes,
+  );
+  const edited = JSON.parse(first.cache!);
+  edited.english = edited.english.replace('without sending it', 'for the sender to review');
+  const chinese = formattedModelNotes.chinese.replace('供检查后再发送', '供发件人审核');
+  let calls = 0;
+  const result = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    JSON.stringify(edited),
+    async input => {
+      calls++;
+      assert.equal(input.translateOnly, true);
+      assert.equal(input.english, edited.english);
+      return { english: input.english, chinese };
+    },
+  );
+  assert.equal(calls, 1);
+  assert.equal(readChineseReleaseNotes('2.2.0', result.changelog, result.chinese), chinese);
+});
+
+test('an edited English split refreshes the previous Chinese arity before reusing its cache', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => formattedModelNotes,
+  );
+  const edited = JSON.parse(first.cache!);
+  edited.english += `\n- \`IMAP\`: Support selecting a Drafts folder. ${link}`;
+  const chinese = formattedModelNotes.chinese + `\n- \`IMAP\`: 支持选择草稿目录。 ${link}`;
+  let calls = 0;
+  const result = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    JSON.stringify(edited),
+    async input => {
+      calls++;
+      assert.equal(input.english, edited.english);
+      return { english: input.english, chinese };
+    },
+  );
+  assert.equal(calls, 1);
+  assert.equal(JSON.parse(result.cache!).english, edited.english);
+  assert.match(result.chinese, /支持选择草稿目录/);
+});
+
 test('cache corruption, another version and oversized cache never silently overwrite drafts', async () => {
   const first = await resolveReleaseNotes(
     '2.2.0',
@@ -174,6 +331,7 @@ test('cache corruption, another version and oversized cache never silently overw
     '{invalid',
     JSON.stringify({ ...JSON.parse(first.cache!), version: '3.0.0' }),
     JSON.stringify({ ...JSON.parse(first.cache!), inputFingerprint: 'invalid' }),
+    JSON.stringify({ ...JSON.parse(first.cache!), chineseInputFingerprint: 'invalid' }),
     'x'.repeat(162_001),
   ])
     await assert.rejects(resolveReleaseNotes('2.2.0', changelog, first.chinese, cache));
