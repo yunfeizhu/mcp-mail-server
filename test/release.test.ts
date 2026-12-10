@@ -667,6 +667,7 @@ test('automatic bilingual notes and their sources are committed with all summari
           number: 17,
           title: 'Fix reply prefixes',
           body: 'Normalize repeated full-width reply prefixes.',
+          references: ['https://github.com/yunfeizhu/mcp-mail-server/pull/17'],
         },
       ]);
       return generatedDraft;
@@ -691,8 +692,11 @@ test('automatic bilingual notes and their sources are committed with all summari
   const bodyUpdate = fixture.calls.find(
     call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
   )!;
-  assert.match((bodyUpdate.body as { body: string }).body, /### English/);
-  assert.match((bodyUpdate.body as { body: string }).body, /### 简体中文/);
+  assert.match((bodyUpdate.body as { body: string }).body, /### Bug Fixes/);
+  assert.match(
+    (bodyUpdate.body as { body: string }).body,
+    /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/,
+  );
   const ci = fixture.calls.findIndex(call => call.route.endsWith('/ci.yml/dispatches'));
   assert.ok(fixture.calls.indexOf(bodyUpdate) > ci);
   assert.equal(fixture.calls.at(-1)!.route, '/graphql');
@@ -723,7 +727,7 @@ test('a preflight snapshot survives Release Please rebuilding the branch without
     },
   });
   assert.equal(rebuilt.isDraft(), false);
-  assert.ok(!rebuilt.calls.some(call => call.route === `${root}/pulls/17`));
+  assert.equal(rebuilt.calls.filter(call => call.route === `${root}/pulls/17`).length, 1);
 });
 
 test('provider failure or GitHub read errors keep the release draft without partial document writes', async () => {
@@ -765,7 +769,42 @@ test('source context only includes associated merged PRs targeting this reposito
       { number: 33, title: 'Other branch', merged_at: '2026-12-10', base: { ...base, ref: 'dev' } },
     ];
   }, source);
-  assert.deepEqual(context, [{ number: 30, title: 'Drafts', body: 'Save without sending' }]);
+  assert.deepEqual(context, [
+    {
+      number: 30,
+      title: 'Drafts',
+      body: 'Save without sending',
+      references: [`https://github.com/yunfeizhu/mcp-mail-server/commit/${sha}`],
+    },
+  ]);
+});
+
+test('source context retains every commit association when one merged PR explains multiple changes', async () => {
+  const commits = ['d'.repeat(40), 'e'.repeat(40)];
+  const references = commits.map(
+    sha => `https://github.com/yunfeizhu/mcp-mail-server/commit/${sha}`,
+  );
+  const source = references.map(url => `- Fix behavior ([commit](${url}))`).join('\n');
+  const context = await releaseNotesContext(async route => {
+    assert.ok(commits.some(sha => route === `${root}/commits/${sha}/pulls`));
+    return [
+      {
+        number: 32,
+        title: 'Detailed behavior fix',
+        body: 'Condition and corrected result.',
+        merged_at: '2026-12-10',
+        base: { ref: 'main', repo: { full_name: 'yunfeizhu/mcp-mail-server' } },
+      },
+    ];
+  }, source);
+  assert.deepEqual(context, [
+    {
+      number: 32,
+      title: 'Detailed behavior fix',
+      body: 'Condition and corrected result.',
+      references,
+    },
+  ]);
 });
 
 test('model generation cannot write documents or update the PR body after its head changed', async () => {
@@ -863,7 +902,7 @@ test('manual translations are included in the release PR without model cache or 
   const update = fixture.calls.find(
     call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
   )!.body as { body: string };
-  assert.match(update.body, /### 简体中文/);
+  assert.match(update.body, /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/);
   assert.match(update.body, /修复回复主题前缀/);
 });
 
@@ -927,8 +966,12 @@ test('bilingual release PR rendering keeps the version envelope and footer, and 
   const notes = { version: '2.1.1', changelog: englishNotes(), chinese: chineseBody };
   const rendered = renderReleasePullRequestBody(body, notes);
   assert.match(rendered, /^:robot: Release\n---\n\n## \[2\.1\.1\]/);
-  assert.match(rendered, /#### Bug Fixes/);
-  assert.match(rendered, /#### 修复/);
+  assert.match(rendered, /### Bug Fixes/);
+  assert.match(rendered, /### 修复/);
+  assert.doesNotMatch(rendered, /### English|### 简体中文/);
+  assert.doesNotMatch(rendered, /<details|<summary|Full Changelog/);
+  assert.match(rendered, /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/);
+  assert.equal(rendered.match(/^---$/gm)?.length, 3);
   assert.ok(rendered.endsWith('Maintainer footer'));
   assert.equal(renderReleasePullRequestBody(rendered, notes), rendered);
   assert.throws(
