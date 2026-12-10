@@ -22,6 +22,25 @@ const notes = {
   english: `### Features\n\n- Save composed email to the IMAP Drafts folder without sending it. ${link}`,
   chinese: `### 新增\n\n- 将撰写的邮件保存到 IMAP 草稿箱，供检查后再发送。${link}`,
 };
+const modelNotes = {
+  changes: [
+    {
+      id: 'change-1',
+      english: {
+        title: 'Email drafts',
+        description: 'Save composed email to the IMAP Drafts folder without sending it.',
+      },
+      chinese: {
+        title: '邮件草稿',
+        description: '将撰写的邮件保存到 IMAP 草稿箱，供检查后再发送。',
+      },
+    },
+  ],
+};
+const formattedModelNotes = {
+  english: `### Features\n\n- **Email drafts:** Save composed email to the IMAP Drafts folder without sending it. ${link}`,
+  chinese: `### 新功能\n\n- **邮件草稿：** 将撰写的邮件保存到 IMAP 草稿箱，供检查后再发送。 ${link}`,
+};
 
 test('bilingual generation binds Chinese to formatted English while preserving release history', async () => {
   const result = await resolveReleaseNotes(
@@ -193,9 +212,13 @@ test('DeepSeek receives a bounded JSON request, with no GitHub credentials in th
     assert.equal(body.stream, false);
     assert.ok(body.max_tokens <= 8192);
     assert.doesNotMatch(init!.body as string, /provider-secret/);
-    return completion(JSON.stringify(notes));
+    const prompt = JSON.parse(body.messages[1].content);
+    assert.equal(prompt.changes[0].id, 'change-1');
+    assert.equal(prompt.changes[0].source, `add draft tool ${link}`);
+    assert.match(body.messages[0].content, /do not just copy or translate the commit title/);
+    return completion(JSON.stringify(modelNotes));
   });
-  assert.deepEqual(await generator({ version: '2.2.0', english: raw }), notes);
+  assert.deepEqual(await generator({ version: '2.2.0', english: raw }), formattedModelNotes);
 });
 
 test('OpenAI-compatible Base URLs and explicit model overrides do not get DeepSeek-only parameters', async () => {
@@ -206,10 +229,32 @@ test('OpenAI-compatible Base URLs and explicit model overrides do not get DeepSe
       const body = JSON.parse(init!.body as string);
       assert.equal(body.model, 'custom-model');
       assert.equal('thinking' in body, false);
-      return completion(JSON.stringify(notes));
+      return completion(JSON.stringify(modelNotes));
     },
   );
   await generator({ version: '2.2.0', english: raw });
+});
+
+test('translation refresh preserves reviewed English instead of forcing it through the new title schema', async () => {
+  const generator = createNotesGenerator({ apiKey: 'test' }, async (_url, init) => {
+    const body = JSON.parse(init!.body as string);
+    const input = JSON.parse(body.messages[1].content);
+    assert.equal(input.translateOnly, true);
+    assert.equal(input.english, notes.english);
+    assert.equal(input.changes, undefined);
+    return completion(JSON.stringify(notes));
+  });
+  assert.deepEqual(
+    await generator({ version: '2.2.0', english: notes.english, translateOnly: true }),
+    notes,
+  );
+});
+
+test('a provider returning the old title-only response cannot silently become a fresh release draft', async () => {
+  const generator = createNotesGenerator({ apiKey: 'test' }, async () =>
+    completion(JSON.stringify({ english: raw, chinese: notes.chinese })),
+  );
+  await assert.rejects(generator({ version: '2.2.0', english: raw }), /every source change/);
 });
 
 test('provider errors and malformed responses fail without echoing provider content or API keys', async () => {
@@ -263,6 +308,27 @@ test('the prompt budget preserves the complete change list while dropping overfl
   assert.equal(fitted.english, english);
   assert.ok(fitted.context!.length > 0 && fitted.context!.length < input.context.length);
   assert.ok(JSON.stringify(fitted).length <= 100_000);
+});
+
+test('the actual structured provider request budgets escaped context after adding change IDs', async () => {
+  const english = raw + 'x'.repeat(35_000);
+  const context = Array.from({ length: 30 }, (_, index) => ({
+    number: index + 1,
+    title: 'Additional source details',
+    body: '\n"\\'.repeat(1300),
+    references: [`https://github.com/yunfeizhu/mcp-mail-server/pull/${index + 1}`],
+  }));
+  const generator = createNotesGenerator({ apiKey: 'test' }, async (_url, init) => {
+    const body = JSON.parse(init!.body as string);
+    const serialized = body.messages[1].content;
+    const input = JSON.parse(serialized);
+    assert.ok(serialized.length <= 100_000);
+    assert.equal(input.changes[0].source, english.slice(english.indexOf('- ') + 2));
+    assert.ok(input.context.length > 0 && input.context.length < context.length);
+    assert.deepEqual(input.context[0].references, context[0].references);
+    return completion(JSON.stringify(modelNotes));
+  });
+  await generator({ version: '2.2.0', english, context });
 });
 
 test('manual Chinese links are retained over repeated refreshes without poisoning the model cache', async () => {

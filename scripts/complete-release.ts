@@ -20,6 +20,7 @@ import {
   type NotesGenerator,
   type NotesSnapshot,
 } from './generate-release-notes';
+import { renderReleaseNotePresentation, type ReleaseNoteContext } from './release-note-format';
 
 const repository = 'yunfeizhu/mcp-mail-server';
 const root = `/repos/${repository}`;
@@ -55,7 +56,7 @@ interface PullRequest {
 
 interface PreparedRelease {
   sha: string;
-  notes?: { version: string; changelog: string; chinese: string };
+  notes?: { version: string; changelog: string; chinese: string; context?: ReleaseNoteContext[] };
 }
 
 /** Keep Release Please's parseable envelope while showing both generated languages for review and GitHub Release. */
@@ -73,18 +74,19 @@ export function renderReleasePullRequestBody(
     start >= 0 && end > start,
     'Unexpected Release Please PR body; do not overwrite human text',
   );
-  const release = englishRelease(notes.version, notes.changelog);
   const heading = notes.changelog.match(/^## .+$/m)![0];
-  const english = release.body.replace(/^### /gm, '#### ');
-  const chinese = notes.chinese.replace(/^### /gm, '#### ');
+  const presentation = renderReleaseNotePresentation(
+    notes.version,
+    notes.changelog,
+    notes.chinese,
+    notes.context,
+  );
   const rendered =
     body.slice(0, start + divider.length) +
     '\n' +
     heading +
-    '\n\n### English\n\n' +
-    english +
-    '\n\n### 简体中文\n\n' +
-    chinese +
+    '\n\n' +
+    presentation +
     '\n' +
     body.slice(end);
   assert.ok(
@@ -261,7 +263,10 @@ async function readOptionalAtCommit(
 }
 
 /** Read public merged PR descriptions as data; no release-branch code is executed. */
-export async function releaseNotesContext(api: GitHubRequest, english: string): Promise<unknown[]> {
+export async function releaseNotesContext(
+  api: GitHubRequest,
+  english: string,
+): Promise<ReleaseNoteContext[]> {
   const commits = [
     ...new Set(
       [
@@ -276,36 +281,44 @@ export async function releaseNotesContext(api: GitHubRequest, english: string): 
       match => Number(match[1]),
     ),
   );
-  const prs: Array<{
+  type SourcePullRequest = {
     number: number;
     title: string;
     body: string;
     merged_at?: string;
     base?: { ref: string; repo?: { full_name: string } };
-  }> = [];
+  };
+  const contexts = new Map<number, ReleaseNoteContext>();
+  const include = (pr: SourcePullRequest, reference: string) => {
+    if (
+      !Number.isSafeInteger(pr.number) ||
+      pr.number <= 0 ||
+      !pr.merged_at ||
+      pr.base?.ref !== 'main' ||
+      pr.base.repo?.full_name !== repository
+    )
+      return;
+    const context = contexts.get(pr.number) ?? {
+      number: pr.number,
+      title: pr.title.slice(0, 500),
+      body: (pr.body || '').slice(0, 4000),
+      references: [],
+    };
+    if (!context.references.includes(reference)) context.references.push(reference);
+    contexts.set(pr.number, context);
+  };
   for (const sha of commits.slice(0, 50)) {
-    prs.push(...(await request<typeof prs>(api, `${root}/commits/${sha}/pulls`)));
+    const prs = await request<SourcePullRequest[]>(api, `${root}/commits/${sha}/pulls`);
+    for (const pr of prs) include(pr, `https://github.com/${repository}/commit/${sha}`);
   }
   for (const number of [...numbers].slice(0, Math.max(0, 50 - commits.length))) {
     assert.ok(Number.isSafeInteger(number) && number > 0, 'Invalid source PR number');
-    prs.push(await request<(typeof prs)[number]>(api, `${root}/pulls/${number}`));
+    include(
+      await request<SourcePullRequest>(api, `${root}/pulls/${number}`),
+      `https://github.com/${repository}/pull/${number}`,
+    );
   }
-  return [
-    ...new Map(
-      prs
-        .filter(
-          pr => pr.merged_at && pr.base?.ref === 'main' && pr.base.repo?.full_name === repository,
-        )
-        .map(pr => [
-          pr.number,
-          {
-            number: pr.number,
-            title: pr.title.slice(0, 500),
-            body: (pr.body || '').slice(0, 4000),
-          },
-        ]),
-    ).values(),
-  ];
+  return [...contexts.values()];
 }
 
 /** Generate or reuse bilingual drafts and atomically synchronize every release document. */
@@ -335,6 +348,9 @@ async function synchronizePullRequest(
   ]);
   const previous =
     options.notesSnapshot?.version === manifest.version ? options.notesSnapshot : undefined;
+  let contextPromise: Promise<ReleaseNoteContext[]> | undefined;
+  const loadContext = () =>
+    (contextPromise ??= releaseNotesContext(api, englishRelease(manifest.version, changelog).body));
   const resolved = await resolveReleaseNotes(
     manifest.version,
     changelog,
@@ -346,7 +362,7 @@ async function synchronizePullRequest(
       ? async input =>
           options.generateNotes!({
             ...input,
-            context: await releaseNotesContext(api, input.english),
+            context: await loadContext(),
           })
       : undefined,
   );
@@ -374,6 +390,7 @@ async function synchronizePullRequest(
     version: manifest.version,
     changelog: updated.changelog,
     chinese: readChineseReleaseNotes(manifest.version, updated.changelog, chineseNotes),
+    context: await loadContext(),
   };
   // Validate the complete description before any document write or CI dispatch.
   renderReleasePullRequestBody(pr.body ?? '', notes);
