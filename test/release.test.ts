@@ -693,7 +693,10 @@ test('automatic bilingual notes and their sources are committed with all summari
     call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
   )!;
   assert.match((bodyUpdate.body as { body: string }).body, /### Bug Fixes/);
-  assert.match((bodyUpdate.body as { body: string }).body, /<summary>简体中文<\/summary>/);
+  assert.match(
+    (bodyUpdate.body as { body: string }).body,
+    /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/,
+  );
   const ci = fixture.calls.findIndex(call => call.route.endsWith('/ci.yml/dispatches'));
   assert.ok(fixture.calls.indexOf(bodyUpdate) > ci);
   assert.equal(fixture.calls.at(-1)!.route, '/graphql');
@@ -899,7 +902,7 @@ test('manual translations are included in the release PR without model cache or 
   const update = fixture.calls.find(
     call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
   )!.body as { body: string };
-  assert.match(update.body, /<summary>简体中文<\/summary>/);
+  assert.match(update.body, /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/);
   assert.match(update.body, /修复回复主题前缀/);
 });
 
@@ -966,8 +969,9 @@ test('bilingual release PR rendering keeps the version envelope and footer, and 
   assert.match(rendered, /### Bug Fixes/);
   assert.match(rendered, /### 修复/);
   assert.doesNotMatch(rendered, /### English|### 简体中文/);
-  assert.match(rendered, /<details>\n<summary>简体中文<\/summary>/);
-  assert.match(rendered, /Full Changelog/);
+  assert.doesNotMatch(rendered, /<details|<summary|Full Changelog/);
+  assert.match(rendered, /### 修复[\s\S]*\n---\n[\s\S]*### Bug Fixes/);
+  assert.equal(rendered.match(/^---$/gm)?.length, 3);
   assert.ok(rendered.endsWith('Maintainer footer'));
   assert.equal(renderReleasePullRequestBody(rendered, notes), rendered);
   assert.throws(

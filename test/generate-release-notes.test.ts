@@ -26,20 +26,20 @@ const modelNotes = {
   changes: [
     {
       id: 'change-1',
-      english: {
-        title: 'Email drafts',
-        description: 'Save composed email to the IMAP Drafts folder without sending it.',
-      },
-      chinese: {
-        title: '邮件草稿',
-        description: '将撰写的邮件保存到 IMAP 草稿箱，供检查后再发送。',
-      },
+      items: [
+        {
+          area: 'create_draft',
+          english:
+            'Add support for saving composed email to the IMAP Drafts folder without sending it.',
+          chinese: '新增将撰写的邮件保存到 IMAP 草稿箱的功能，供检查后再发送。',
+        },
+      ],
     },
   ],
 };
 const formattedModelNotes = {
-  english: `### Features\n\n- **Email drafts:** Save composed email to the IMAP Drafts folder without sending it. ${link}`,
-  chinese: `### 新功能\n\n- **邮件草稿：** 将撰写的邮件保存到 IMAP 草稿箱，供检查后再发送。 ${link}`,
+  english: `### 🚀 Features\n\n- \`create_draft\`: Add support for saving composed email to the IMAP Drafts folder without sending it. ${link}`,
+  chinese: `### 🚀 新功能\n\n- \`create_draft\`: 新增将撰写的邮件保存到 IMAP 草稿箱的功能，供检查后再发送。 ${link}`,
 };
 
 test('bilingual generation binds Chinese to formatted English while preserving release history', async () => {

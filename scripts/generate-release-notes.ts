@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { format, resolveConfig } from 'prettier';
-import { formatGeneratedReleaseNotes, parseReleaseNoteChanges } from './release-note-format';
+import {
+  formatGeneratedReleaseNotes,
+  parseReleaseNoteChanges,
+  releaseNoteSourceOrder,
+} from './release-note-format';
 import {
   assertChineseReleaseBody,
   chineseReleaseNotesPath,
@@ -126,6 +130,8 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
   const notes = value as BilingualNotes;
   const expectedItems = source.match(/^[-*] /gm)?.length ?? 0;
   assert.ok(expectedItems > 0, 'English release input must contain change items');
+  const order: Partial<Record<'english' | 'chinese', number[]>> = {};
+  const areas: Partial<Record<'english' | 'chinese', (string | null)[]>> = {};
   for (const language of ['english', 'chinese'] as const) {
     const body = notes[language];
     assert.ok(
@@ -144,16 +150,26 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
       }),
       'Generated notes cannot contain control characters',
     );
-    assert.equal(
-      body.match(/^[-*] /gm)?.length,
-      expectedItems,
-      'Generated notes must retain every change item',
+    order[language] = releaseNoteSourceOrder(source, body);
+    areas[language] = parseReleaseNoteChanges(body).map(
+      change => /^`([^`]+)`[:：]\s/.exec(change.source)?.[1] ?? null,
     );
     assert.deepEqual(
       links(body),
       links(source),
       'Generated notes must preserve exactly the source links',
     );
+  }
+  assert.deepEqual(
+    order.english,
+    order.chinese,
+    'Both languages must cover the same atomic changes',
+  );
+  for (const [index, area] of areas.english!.entries()) {
+    const translated = areas.chinese![index];
+    // Earlier free-form caches did not require an area prefix in both languages.
+    if (area !== null && translated !== null)
+      assert.equal(area, translated, 'Both languages must retain matching item areas');
   }
   assert.match(notes.english, /[a-z]{2,}/i, 'English release body must contain English prose');
   assertChineseReleaseBody(notes.chinese, 'Generated Chinese notes');
@@ -285,7 +301,7 @@ export function createNotesGenerator(
     );
     const instructions = input.translateOnly
       ? 'Return JSON with exactly two string fields: english and chinese. Return english unchanged and translate only chinese into Simplified Chinese, preserving its Markdown structure and every source link.'
-      : 'Return JSON with one changes array, in input order. Each entry must have the input id and english and chinese objects, each with a title and description string. The title is a short user-facing label; the description is one to three concrete sentences explaining behavior and impact. For a fix, explain the triggering condition and corrected result. For a feature, explain what users can do and relevant options or limits supported by the source. Use the merged PR details matched by references; do not just copy or translate the commit title. Keep tool names, parameters, flags and API identifiers in single backticks. English sentences start with a capital letter. Descriptions must add information beyond their titles. Be concise when source evidence is sparse; do not invent details to meet a word count. No headings, list markers, bold delimiters in titles, links or URLs: source categories and citations are added by code. Chinese must be Simplified Chinese.';
+      : 'Return JSON with one changes array in input order. Each entry has the input id and an items array. Each item has area (an existing tool, protocol or module identifier such as create_draft, HTML or IMAP), english and chinese (concise change sentences). Use the merged PR details matched by references; do not just copy or translate the commit title. Split genuinely independent behaviors in the same PR into separate items, not multiple paraphrases of one fix. Return one to ten items per source; do not split a source without a unique source citation. Match the same atomic points in both languages. For a fix name the triggering condition and corrected behavior; for a feature state what users can do. Prefer one clear sentence per item, with a second only if essential. Keep parameters and API identifiers in single backticks. English starts with Add, Fix, Improve, Support or another appropriate capitalized verb. Chinese must be Simplified Chinese. Be concise when evidence is sparse; do not invent detail to meet a word count. No titles, marketing labels, introductory paragraphs, headings, list markers, bold labels, emoji, contributor names, links or URLs: code supplies area prefixes, categories, source citations and verified authors.';
     const response = await request(endpoint, {
       method: 'POST',
       redirect: 'error',

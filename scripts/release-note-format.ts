@@ -15,6 +15,7 @@ export interface ReleaseNoteContext {
   title: string;
   body: string;
   references: string[];
+  author?: string;
 }
 
 /** Assign stable input-order IDs so prose cannot silently move between source changes. */
@@ -47,28 +48,65 @@ export function parseReleaseNoteChanges(source: string): ReleaseNoteChange[] {
   return changes;
 }
 
-const chineseHeadings: Record<string, string> = {
-  Features: '新功能',
-  Added: '新增',
-  'Bug Fixes': '修复',
-  Fixed: '修复',
-  'Performance Improvements': '性能优化',
-  Performance: '性能优化',
-  'BREAKING CHANGES': '不兼容变更',
-  '⚠ BREAKING CHANGES': '不兼容变更',
-  'Breaking Changes': '不兼容变更',
-  Changed: '变更',
-  Deprecated: '弃用',
-  Removed: '移除',
-  Security: '安全',
-  Documentation: '文档',
-  Changes: '其他变更',
+const categories: Record<string, [string, string, string]> = {
+  Features: ['🚀', 'Features', '新功能'],
+  Added: ['🚀', 'Features', '新功能'],
+  'Bug Fixes': ['🐞', 'Bug Fixes', '问题修复'],
+  Fixed: ['🐞', 'Bug Fixes', '问题修复'],
+  'Performance Improvements': ['⚡️', 'Performance', '性能优化'],
+  Performance: ['⚡️', 'Performance', '性能优化'],
+  'BREAKING CHANGES': ['⚠️', 'Breaking Changes', '不兼容变更'],
+  'Breaking Changes': ['⚠️', 'Breaking Changes', '不兼容变更'],
+  Changed: ['🔧', 'Changes', '变更'],
+  Deprecated: ['⚠️', 'Deprecated', '弃用'],
+  Removed: ['🗑️', 'Removed', '移除'],
+  Security: ['🔒', 'Security', '安全'],
+  Documentation: ['📝', 'Documentation', '文档'],
+  Changes: ['🔧', 'Changes', '其他变更'],
 };
 
-function prose(value: unknown, title: boolean): string {
-  assert.ok(typeof value === 'string' && value.trim(), 'Each change needs a title and description');
+function referenceKey(change: ReleaseNoteChange): string {
+  return JSON.stringify(
+    [...new Set(change.references.map(reference => /\]\(([^)]+)\)/.exec(reference)![1]))].sort(),
+  );
+}
+
+/** Allow atomic splits only when citations identify each source unambiguously; retain source order and coverage. */
+export function releaseNoteSourceOrder(source: string, body: string): number[] {
+  const originals = parseReleaseNoteChanges(source);
+  const items = parseReleaseNoteChanges(body);
+  const keys = originals.map(referenceKey);
+  const unique =
+    originals.every(change => change.references.length > 0) && new Set(keys).size === keys.length;
+  if (!unique) {
+    assert.equal(items.length, originals.length, 'Unlinked or ambiguous sources cannot be split');
+    return items.map((item, index) => {
+      assert.ok(referenceKey(item) === keys[index], 'Generated citations must retain source order');
+      return index;
+    });
+  }
+  const counts = new Map<number, number>();
+  let previous = -1;
+  const order = items.map(item => {
+    const index = keys.indexOf(referenceKey(item));
+    assert.ok(
+      index >= 0 && (index === previous || index === previous + 1),
+      'Generated notes must retain every source in order',
+    );
+    const count = (counts.get(index) ?? 0) + 1;
+    assert.ok(count <= 10, 'Too many items for one source change');
+    counts.set(index, count);
+    previous = index;
+    return index;
+  });
+  assert.equal(previous, originals.length - 1, 'Generated notes must retain every source change');
+  return order;
+}
+
+function prose(value: unknown): string {
+  assert.ok(typeof value === 'string' && value.trim(), 'Each item needs concrete change prose');
   const text = value.trim();
-  assert.ok(text.length <= (title ? 160 : 3000), 'Generated change prose is too large');
+  assert.ok(text.length <= 1500, 'Generated change prose is too large');
   assert.doesNotMatch(
     text,
     /[\r\n]|`{3,}|~{3,}|\]\(|https?:\/\//i,
@@ -79,11 +117,16 @@ function prose(value: unknown, title: boolean): string {
     /<[^>]*>/,
     'Change prose cannot contain raw HTML',
   );
-  if (title) assert.doesNotMatch(text, /\*\*/, 'Change titles cannot contain bold delimiters');
+  assert.doesNotMatch(
+    text.replace(/`[^`]*`/g, ''),
+    /(^|[\s(])@[A-Za-z0-9-]+\b/,
+    'Contributor mentions must come from GitHub metadata',
+  );
+  assert.doesNotMatch(text, /\*\*/, 'Change prose cannot contain bold labels');
   return text;
 }
 
-/** Keep categories, source order and citations in code; the model supplies only the explanation. */
+/** Render atomic, concise tool-prefixed entries; code controls categories, source order and citations. */
 export function formatGeneratedReleaseNotes(
   source: string,
   value: unknown,
@@ -103,54 +146,102 @@ export function formatGeneratedReleaseNotes(
       entry && entry.id === change.id,
       'Generated changes must retain source IDs and order',
     );
-    for (const language of ['english', 'chinese'] as const) {
-      const localized = entry[language] as { title?: unknown; description?: unknown } | undefined;
-      assert.ok(localized && typeof localized === 'object', 'Each change needs both languages');
-      const title = prose(localized.title, true);
-      const description = prose(localized.description, false);
-      const normalize = (text: string) => text.toLowerCase().replace(/[\p{P}\p{Z}\s]/gu, '');
+    assert.ok(
+      Array.isArray(entry.items) && entry.items.length > 0 && entry.items.length <= 10,
+      'Each source change needs one to ten atomic items',
+    );
+    const key = change.heading.replace(/^[^\p{L}\p{N}]+/u, '');
+    const [icon, englishHeading, chineseHeading] = categories[key] ?? ['🔧', key, '其他变更'];
+    const seen = new Set<string>();
+    for (const raw of entry.items) {
+      assert.ok(raw && typeof raw === 'object', 'Invalid atomic change item');
+      const item = raw as { area?: unknown; english?: unknown; chinese?: unknown };
       assert.ok(
-        normalize(title) !== normalize(description),
-        'Change descriptions must explain more than the title',
+        typeof item.area === 'string' && /^[A-Za-z][A-Za-z0-9_.-]{0,79}$/.test(item.area),
+        'Item area must be a tool, protocol or module identifier',
       );
-      const heading =
-        language === 'english' ? change.heading : (chineseHeadings[change.heading] ?? '其他变更');
-      if (heading !== previous[language]) {
-        bodies[language] += `\n\n### ${heading}`;
-        previous[language] = heading;
+      const descriptions = { english: prose(item.english), chinese: prose(item.chinese) };
+      const identity = JSON.stringify([item.area, descriptions.english, descriptions.chinese]);
+      assert.ok(!seen.has(identity), 'Duplicate atomic change item');
+      seen.add(identity);
+      for (const language of ['english', 'chinese'] as const) {
+        const description = descriptions[language];
+        const heading = `${icon} ${language === 'english' ? englishHeading : chineseHeading}`;
+        const newSection = heading !== previous[language];
+        if (newSection) {
+          bodies[language] += `\n\n### ${heading}`;
+          previous[language] = heading;
+        }
+        const references = change.references.length ? ` (${change.references.join(', ')})` : '';
+        bodies[language] +=
+          `${newSection ? '\n\n' : '\n'}- \`${item.area}\`: ${description}${references}`;
       }
-      const references = change.references.length ? ` (${change.references.join(', ')})` : '';
-      const colon = language === 'chinese' ? '：' : ':';
-      bodies[language] +=
-        `\n\n- **${title.replace(/[:：]$/, '')}${colon}** ${description}${references}`;
     }
   }
+  const englishOrder = releaseNoteSourceOrder(source, bodies.english);
+  assert.deepEqual(
+    releaseNoteSourceOrder(source, bodies.chinese),
+    englishOrder,
+    'Both languages must cover the same atomic changes',
+  );
   return { english: bodies.english.trim(), chinese: bodies.chinese.trim() };
 }
 
-/** Add only verified PR associations, retaining the original commit citation and maintainer links. */
+/** Prefer verified PR citations and real author profiles; retain commit fallback and maintainer links. */
 function withPullRequestLinks(body: string, context: readonly ReleaseNoteContext[]): string {
   return body
     .split('\n')
     .map(line => {
-      const existing = new Set([...line.matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]));
-      return line.replace(/\[[^\]\n]+\]\(([^)\n]+)\)/g, (citation, url: string) => {
-        const additions: string[] = [];
-        for (const pr of context) {
-          if (!Number.isSafeInteger(pr.number) || pr.number <= 0 || !pr.references.includes(url))
-            continue;
-          const target = `${repositoryUrl}/pull/${pr.number}`;
-          if (existing.has(target)) continue;
-          existing.add(target);
-          additions.push(`[#${pr.number}](${target})`);
-        }
-        return [...additions, citation].join(', ');
-      });
+      const start = line.lastIndexOf(' (');
+      if (start < 0 || !line.endsWith(')')) return line;
+      const tail = line.slice(start + 2, -1);
+      const references = tail.match(/\[[^\]\n]+\]\([^)\n]+\)/g) ?? [];
+      if (!references.length || references.join(', ') !== tail) return line;
+      const urls = references.map(reference => /\]\(([^)]+)\)/.exec(reference)![1]);
+      const prs = context
+        .filter(
+          pr =>
+            Number.isSafeInteger(pr.number) &&
+            pr.number > 0 &&
+            pr.references.some(url => urls.includes(url)),
+        )
+        .sort((a, b) => a.number - b.number);
+      if (!prs.length) return line;
+      const prefix = line.slice(0, start);
+      const existing = new Set([...prefix.matchAll(/\]\(([^)]+)\)/g)].map(match => match[1]));
+      const citations = new Set(
+        prs
+          .filter(pr => !existing.has(`${repositoryUrl}/pull/${pr.number}`))
+          .map(pr => `[#${pr.number}](${repositoryUrl}/pull/${pr.number})`),
+      );
+      for (const [index, reference] of references.entries()) {
+        const url = urls[index];
+        const mappedCommit =
+          url.startsWith(`${repositoryUrl}/commit/`) && prs.some(pr => pr.references.includes(url));
+        const mappedPR = prs.some(pr => url === `${repositoryUrl}/pull/${pr.number}`);
+        if (!mappedCommit && !mappedPR) citations.add(reference);
+      }
+      const authors = [
+        ...new Set(
+          prs
+            .map(pr => pr.author)
+            .filter(
+              (author): author is string =>
+                typeof author === 'string' &&
+                /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/.test(author),
+            ),
+        ),
+      ];
+      const credits = authors
+        .filter(author => !existing.has(`https://github.com/${author}`))
+        .map(author => `[@${author}](https://github.com/${author})`)
+        .join(' ');
+      return `${prefix}${credits ? ` ${credits}` : ''}${citations.size ? ` (${[...citations].join(', ')})` : ''}`;
     })
     .join('\n');
 }
 
-/** Render English first, a collapsible translation, and a source-derived comparison link. */
+/** Follow the visible bilingual list layout: Chinese, a divider, then English. */
 export function renderReleaseNotePresentation(
   version: string,
   changelog: string,
@@ -160,12 +251,5 @@ export function renderReleaseNotePresentation(
   const release = englishRelease(version, changelog);
   const english = withPullRequestLinks(release.body, context);
   const translated = withPullRequestLinks(chinese, context);
-  const heading = changelog.match(/^## .+$/m)![0];
-  const url = /^## \[[^\]]+\]\(([^)]+)\)/.exec(heading)?.[1];
-  const range = url?.startsWith(`${repositoryUrl}/compare/`)
-    ? url.slice(`${repositoryUrl}/compare/`.length)
-    : undefined;
-  const validRange =
-    range && /^v\d+\.\d+\.\d+\.\.\.v\d+\.\d+\.\d+$/.test(range) && range.endsWith(`...v${version}`);
-  return `${english}\n\n<details>\n<summary>简体中文</summary>\n\n${translated}\n\n</details>${validRange ? `\n\n**Full Changelog**: [${range}](${url})` : ''}`;
+  return `${translated}\n\n---\n\n${english}`;
 }

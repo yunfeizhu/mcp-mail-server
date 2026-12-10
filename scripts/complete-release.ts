@@ -287,6 +287,7 @@ export async function releaseNotesContext(
     body: string;
     merged_at?: string;
     base?: { ref: string; repo?: { full_name: string } };
+    user?: { login: string; type?: string };
   };
   const contexts = new Map<number, ReleaseNoteContext>();
   const include = (pr: SourcePullRequest, reference: string) => {
@@ -303,6 +304,7 @@ export async function releaseNotesContext(
       title: pr.title.slice(0, 500),
       body: (pr.body || '').slice(0, 4000),
       references: [],
+      ...(pr.user?.type !== 'Bot' && pr.user?.login ? { author: pr.user.login } : {}),
     };
     if (!context.references.includes(reference)) context.references.push(reference);
     contexts.set(pr.number, context);
