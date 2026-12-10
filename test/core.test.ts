@@ -3115,6 +3115,176 @@ test('htmlToPlainText processes malformed/unclosed tags in linear time and extra
   assert.equal(htmlToPlainText('<img src="cid:spacer" alt="   ">'), '');
 });
 
+test('HTML conversion and reply quotes preserve Unicode offsets around style and script tags', () => {
+  const cases = [
+    {
+      html: '<p>İstanbul</p><STYLE>p { color: red }</STYLE><p>Important body</p>',
+      expected: 'İstanbul\nImportant body',
+    },
+    {
+      html: '<script>İ</scriptish>hidden</ScRiPt><p>Important body</p>',
+      expected: 'Important body',
+    },
+    {
+      html: '<p>İ</p><style>İ</style><p>A</p><script>İ</script ><p>B</p>',
+      expected: 'İ\nA\nB',
+    },
+    { html: '<p>İ</p><script>hidden</scriptish>', expected: 'İ' },
+  ];
+  for (const { html, expected } of cases) {
+    assert.equal(htmlToPlainText(html), expected);
+    const reply = appendQuotedOriginal(
+      { text: 'Reply', html: '<p>Reply</p>' },
+      undefined,
+      html,
+      '2026-12-10',
+      'author@example.com',
+    );
+    assert.ok(
+      reply.text.includes(
+        expected
+          .split('\n')
+          .map(line => `> ${line}`)
+          .join('\n'),
+      ),
+    );
+    assert.ok(reply.html.includes(expected.replace(/\n/g, '<br>')));
+    assert.doesNotMatch(reply.text, /hidden|color: red/);
+    assert.doesNotMatch(reply.html, /hidden|color: red/);
+  }
+});
+
+test('IMAPClient uses extended LIST roles to discover localized Drafts and Sent mailboxes', async t => {
+  const [{ MailConnectionManager }, { MailMCPServer }] = await loadMailRuntime();
+  for (const ordinaryDraftsExists of [false, true]) {
+    await t.test(`ordinary Drafts folder exists: ${ordinaryDraftsExists}`, async () => {
+      const transport = new TestImap({
+        user: 'test@example.com',
+        password: 'not-used',
+        host: 'localhost',
+        keepalive: false,
+      });
+      transport._caps = ['SPECIAL-USE', 'LIST-EXTENDED'];
+      transport.delimiter = '/';
+      const commands: string[] = [];
+      transport._enqueue = (command: string, callback: any) => {
+        commands.push(command);
+        transport._curReq = { cbargs: [] };
+        const extended = command.includes('RETURN (SPECIAL-USE)');
+        const boxes = [
+          { name: 'Brouillons', flags: extended ? ['\\Drafts'] : [] },
+          { name: 'Envoyes', flags: extended ? ['\\Sent'] : [] },
+          ...(ordinaryDraftsExists ? [{ name: 'Drafts', flags: [] }] : []),
+        ];
+        for (const box of boxes) {
+          transport._resUntagged({ type: 'list', text: { ...box, delimiter: '/' } });
+        }
+        const parsedBoxes = transport._curReq.cbargs[0];
+        transport._curReq = undefined;
+        callback(null, parsedBoxes);
+      };
+      const client = new IMAPClient({
+        host: 'localhost',
+        port: 993,
+        username: 'test@example.com',
+        password: 'not-used',
+      });
+      Object.assign(client, { imap: transport, connected: true, authenticated: true });
+      const manager = new MailConnectionManager();
+      manager.imapClient = client;
+      manager.ensure = async () => undefined;
+      const server = new MailMCPServer({ registerProcessHandlers: false });
+      server.connections = manager;
+      const appendedTo: string[] = [];
+      client.appendMessageToFolder = async (_raw: Buffer, mailbox: string) => {
+        appendedTo.push(mailbox);
+        if (mailbox !== 'Brouillons') {
+          throw new SentAppendError('not the real Drafts mailbox', 'select', 'not-appended');
+        }
+        return { uidValidity: 1, uid: 2 };
+      };
+      try {
+        assert.equal((await manager.getDraftsMailboxCandidates())[0], 'Brouillons');
+        assert.equal((await manager.getSentMailboxCandidates())[0], 'Envoyes');
+        const response = await server.handleCreateDraft({ text: 'Draft body' });
+        const payload = JSON.parse(response.content[0].text);
+        assert.equal(response.isError, undefined);
+        assert.equal(payload.saved, true);
+        assert.equal(payload.mailbox, 'Brouillons');
+        assert.deepEqual(appendedTo, ['Brouillons']);
+        assert.ok(commands.every(command => command === 'LIST "" "*" RETURN (SPECIAL-USE)'));
+
+        const queriesBeforeOverride = commands.length;
+        await server.handleCreateDraft({ text: 'Explicit draft', mailbox: 'Brouillons' });
+        assert.equal(commands.length, queriesBeforeOverride);
+      } finally {
+        await server.server.close();
+      }
+    });
+  }
+});
+
+test('IMAPClient retains plain LIST for legacy servers and protocol-level extension rejection', async t => {
+  for (const rejection of [undefined, 'BAD', 'NO']) {
+    await t.test(rejection ?? 'no SPECIAL-USE capability', async () => {
+      const commands: string[] = [];
+      const transport = new TestImap({
+        user: 'test@example.com',
+        password: 'not-used',
+        host: 'localhost',
+      });
+      transport._caps = rejection ? ['SPECIAL-USE'] : [];
+      const boxes = { Drafts: { attribs: [], delimiter: '/', children: null } };
+      transport._enqueue = (command: string, callback: any) => {
+        commands.push(command);
+        if (command.includes('SPECIAL-USE')) {
+          callback(Object.assign(new Error('extension rejected'), { type: rejection }));
+        } else {
+          callback(null, boxes);
+        }
+      };
+      const client = new IMAPClient({
+        host: 'localhost',
+        port: 993,
+        username: 'test@example.com',
+        password: 'not-used',
+      });
+      Object.assign(client, { imap: transport, connected: true, authenticated: true });
+      assert.deepEqual(await client.getBoxes(), boxes);
+      assert.deepEqual(
+        commands,
+        rejection ? ['LIST "" "*" RETURN (SPECIAL-USE)', 'LIST "" "*"'] : ['LIST "" "*"'],
+      );
+    });
+  }
+});
+
+test('IMAPClient does not retry LIST after a transport error or connection close', async t => {
+  for (const failure of ['error', 'close']) {
+    await t.test(failure, async () => {
+      const transport = new TestEventEmitter();
+      const commands: string[] = [];
+      transport.serverSupports = () => true;
+      transport.getBoxes = () => assert.fail('a transport failure must not fall back to LIST');
+      transport._enqueue = (command: string, callback: any) => {
+        commands.push(command);
+        if (failure === 'error') callback(new Error('socket failed'));
+        else queueMicrotask(() => transport.emit('close', false));
+      };
+      const client = new IMAPClient({
+        host: 'localhost',
+        port: 993,
+        username: 'test@example.com',
+        password: 'not-used',
+      });
+      Object.assign(client, { imap: transport, connected: true, authenticated: true });
+      await assert.rejects(() => client.getBoxes(), /socket failed|connection closed/);
+      assert.deepEqual(commands, ['LIST "" "*" RETURN (SPECIAL-USE)']);
+      assert.equal(transport.listenerCount('close'), 0);
+    });
+  }
+});
+
 test('MailConnectionManager prioritizes selectable \\Drafts mailboxes, caches, and falls back when getBoxes fails', async () => {
   const [{ MailConnectionManager }] = await loadMailRuntime();
   const manager = new MailConnectionManager();
