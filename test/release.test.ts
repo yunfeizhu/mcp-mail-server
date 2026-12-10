@@ -10,6 +10,7 @@ import {
   GitHubResponseError,
   renderReleasePullRequestBody,
   releaseNotesContext,
+  findNotesSnapshotArtifact,
   type GitHubRequest,
 } from '../scripts/complete-release';
 import {
@@ -30,6 +31,7 @@ const branch = 'release-please--branches--main--components--mcp-mail-server';
 const initialSha = 'a'.repeat(40);
 const synchronizedSha = 'b'.repeat(40);
 const concurrentSha = 'c'.repeat(40);
+const baseSha = 'e'.repeat(40);
 const historicalNotes = '## [2.1.0] - 2026-09-27\n\n### 新增\n\n- 手写历史说明\n';
 const chineseBody =
   '### 修复\n\n- **mail:** 修复回复主题前缀，并保留历史描述和链接。([#17](https://github.com/yunfeizhu/mcp-mail-server/pull/17))';
@@ -489,6 +491,8 @@ function releaseApi(
     chineseNotes?: string | null;
     notesCache?: string;
     readFailure?: number;
+    baseChinese?: string;
+    baseCache?: string;
   } = {},
 ) {
   const source = options.alreadySynchronized ?? documents();
@@ -545,7 +549,7 @@ function releaseApi(
         body: pullBody,
         user: { login: options.bot === false ? 'contributor' : 'github-actions[bot]' },
         labels: [{ name: 'autorelease: pending' }],
-        base: { ref: 'main', repo: { full_name: 'yunfeizhu/mcp-mail-server' } },
+        base: { ref: 'main', sha: baseSha, repo: { full_name: 'yunfeizhu/mcp-mail-server' } },
         head: {
           sha,
           ref: branch,
@@ -564,14 +568,28 @@ function releaseApi(
     }
     if (route.startsWith(`${root}/contents/`)) {
       const [filename, ref] = route.slice(`${root}/contents/`.length).split('?ref=');
-      assert.equal(ref, initialSha, 'Read files only from the immutable PR head');
-      if (!(filename in files)) {
+      assert.ok(
+        [initialSha, baseSha].includes(ref),
+        'Read files only from immutable PR/base commits',
+      );
+      const selected: Record<string, string> =
+        ref === baseSha
+          ? {
+              ...(options.baseChinese === undefined
+                ? {}
+                : { 'release-notes/2.1.1.zh.md': options.baseChinese }),
+              ...(options.baseCache === undefined
+                ? {}
+                : { 'release-notes/2.1.1.json': options.baseCache }),
+            }
+          : files;
+      if (!(filename in selected)) {
         throw new GitHubResponseError(options.readFailure ?? 404, method, route);
       }
       return {
         type: 'file',
         encoding: 'base64',
-        content: Buffer.from(files[filename]).toString('base64'),
+        content: Buffer.from(selected[filename]).toString('base64'),
       };
     }
     if (route === `${root}/pulls/17`) {
@@ -774,10 +792,133 @@ test('model API credentials are scoped only to trusted main release preparation'
   assert.match(workflow, /github.ref == 'refs\/heads\/main'/);
   assert.match(workflow, /RELEASE_NOTES_API_KEY: \$\{\{ secrets.RELEASE_NOTES_API_KEY \}\}/);
   assert.match(workflow, /RELEASE_NOTES_CACHE_PATH: \$\{\{ runner.temp \}\}/);
+  const paths = [...workflow.matchAll(/RELEASE_NOTES_CACHE_PATH: (.+)/g)].map(match => match[1]);
+  assert.equal(paths.length, 2);
+  assert.equal(paths[0], paths[1]);
   for (const name of ['ci.yml', 'publish-npm.yml', 'preview-package.yml']) {
     const text = await readFile(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
     assert.doesNotMatch(text, /RELEASE_NOTES_API_KEY/);
   }
+});
+
+test('a rebuilt branch cannot replace a matching saved Chinese edit with its old main source', async () => {
+  const old = createChineseReleaseNotes('2.1.1', englishNotes(), chineseBody);
+  const edited = old.replace('历史描述', '人工核对后的描述');
+  const preflight = releaseApi({ chineseNotes: old, baseChinese: old });
+  const snapshot = await draftExistingReleasePullRequest(preflight.api, true, {
+    version: '2.1.1',
+    chinese: edited,
+  });
+  assert.equal(snapshot?.chinese, edited);
+  const rebuilt = releaseApi({ chineseNotes: old });
+  await completeReleasePullRequest(rebuilt.api, 19, { ...fastWait, notesSnapshot: snapshot });
+  const body = rebuilt.calls.find(
+    call => call.method === 'PATCH' && call.route === `${root}/pulls/19`,
+  )!.body as { body: string };
+  assert.match(body.body, /人工核对后的描述/);
+});
+
+test('a saved English edit survives a failed generation and a subsequent rebuilt-branch retry', async () => {
+  const resolved = await resolveReleaseNotes(
+    '2.1.1',
+    englishNotes(),
+    undefined,
+    undefined,
+    async () => generatedDraft,
+  );
+  const edited = JSON.parse(resolved.cache!);
+  edited.english = edited.english.replace(
+    'retaining the original subject',
+    'retaining the reviewed subject',
+  );
+  const before = releaseApi({ notesCache: JSON.stringify(edited), chineseNotes: resolved.chinese });
+  const persisted = await draftExistingReleasePullRequest(before.api, true);
+  const failed = releaseApi({ chineseNotes: null });
+  await assert.rejects(
+    completeReleasePullRequest(failed.api, 19, {
+      ...fastWait,
+      notesSnapshot: persisted,
+      generateNotes: async () => {
+        throw new Error('provider unavailable');
+      },
+    }),
+    /provider unavailable/,
+  );
+  const retried = releaseApi({ chineseNotes: null });
+  await completeReleasePullRequest(retried.api, 19, {
+    ...fastWait,
+    notesSnapshot: JSON.parse(JSON.stringify(persisted)),
+    generateNotes: async input => {
+      assert.match(input.english, /reviewed subject/);
+      assert.equal(input.translateOnly, true);
+      return { english: input.english, chinese: generatedDraft.chinese };
+    },
+  });
+  assert.equal(retried.isDraft(), false);
+});
+
+test('manual translations are included in the release PR without model cache or credentials', async () => {
+  const fixture = releaseApi();
+  await completeReleasePullRequest(fixture.api, 19, fastWait);
+  const update = fixture.calls.find(
+    call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
+  )!.body as { body: string };
+  assert.match(update.body, /### 简体中文/);
+  assert.match(update.body, /修复回复主题前缀/);
+});
+
+test('an overlong bilingual PR body fails before document writes or CI dispatch', async () => {
+  const fixture = releaseApi({
+    existingReady: true,
+    chineseNotes: createChineseReleaseNotes(
+      '2.1.1',
+      englishNotes(),
+      '### 修复\n\n- ' + '文'.repeat(66_000),
+    ),
+  });
+  await assert.rejects(
+    completeReleasePullRequest(fixture.api, 19, fastWait),
+    /GitHub character limit/,
+  );
+  assert.equal(fixture.isDraft(), true);
+  assert.ok(!fixture.calls.some(call => call.route.includes('/git/')));
+  assert.ok(!fixture.calls.some(call => call.route.endsWith('/ci.yml/dispatches')));
+});
+
+test('snapshot artifacts are restored only from canonical main release workflows, including earlier run attempts', async () => {
+  const run = {
+    id: 123,
+    path: '.github/workflows/release-please.yml',
+    head_branch: 'main',
+    head_repository: { full_name: 'yunfeizhu/mcp-mail-server' },
+    event: 'push',
+    status: 'completed',
+  };
+  const calls: string[] = [];
+  const result = await findNotesSnapshotArtifact(async route => {
+    calls.push(route);
+    if (route.includes('/workflows/'))
+      return {
+        workflow_runs: [
+          { ...run, id: 200, head_repository: { full_name: 'fork/project' } },
+          { ...run, id: 201, head_branch: 'feature' },
+          { ...run, id: 202, event: 'pull_request' },
+          { ...run, id: 203, path: '.github/workflows/other.yml' },
+          { ...run, id: 300, status: 'in_progress' },
+          run,
+        ],
+      };
+    assert.equal(route, `${root}/actions/runs/300/artifacts?per_page=100`);
+    return {
+      artifacts: [
+        { id: 1, name: 'release-notes-snapshot-1', size_in_bytes: 100, expired: false },
+        { id: 2, name: 'release-notes-snapshot-2', size_in_bytes: 100, expired: true },
+        { id: 3, name: 'untrusted-name', size_in_bytes: 100, expired: false },
+      ],
+    };
+  }, 300);
+  assert.deepEqual(result, { runId: 300, name: 'release-notes-snapshot-1' });
+  assert.equal(calls.length, 2);
 });
 
 test('bilingual release PR rendering keeps the version envelope and footer, and refuses human-only bodies', () => {

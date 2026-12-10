@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readFile, writeFile } from 'node:fs/promises';
+import { appendFile, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,8 @@ import {
   bilingualNotesPath,
   createNotesGenerator,
   resolveReleaseNotes,
+  mergeNotesSnapshots,
+  parseNotesSnapshot,
   type NotesGenerator,
   type NotesSnapshot,
 } from './generate-release-notes';
@@ -47,7 +49,7 @@ interface PullRequest {
   body?: string;
   user: { login: string };
   labels: { name: string }[];
-  base: { ref: string; repo: { full_name: string } };
+  base: { ref: string; sha?: string; repo: { full_name: string } };
   head: { ref: string; sha: string; repo: { full_name: string } };
 }
 
@@ -75,7 +77,7 @@ export function renderReleasePullRequestBody(
   const heading = notes.changelog.match(/^## .+$/m)![0];
   const english = release.body.replace(/^### /gm, '#### ');
   const chinese = notes.chinese.replace(/^### /gm, '#### ');
-  return (
+  const rendered =
     body.slice(0, start + divider.length) +
     '\n' +
     heading +
@@ -84,8 +86,12 @@ export function renderReleasePullRequestBody(
     '\n\n### 简体中文\n\n' +
     chinese +
     '\n' +
-    body.slice(end)
+    body.slice(end);
+  assert.ok(
+    Array.from(rendered).length <= 65_536,
+    'Release PR body exceeds GitHub character limit',
   );
+  return rendered;
 }
 
 interface WorkflowRun {
@@ -146,6 +152,7 @@ async function setDraft(api: GitHubRequest, pr: PullRequest, draft: boolean): Pr
 export async function draftExistingReleasePullRequest(
   api: GitHubRequest,
   cacheNotes = false,
+  recovered?: NotesSnapshot,
 ): Promise<NotesSnapshot | undefined> {
   const prs = await request<{ number: number }[]>(
     api,
@@ -162,13 +169,69 @@ export async function draftExistingReleasePullRequest(
         version: string;
       };
       const version = manifest.version;
-      const [cache, chinese] = await Promise.all([
+      const [cache, chinese, baseCache, baseChinese] = await Promise.all([
         readOptionalAtCommit(api, bilingualNotesPath(version), pr.head.sha),
         readOptionalAtCommit(api, chineseReleaseNotesPath(version), pr.head.sha),
+        pr.base.sha
+          ? readOptionalAtCommit(api, bilingualNotesPath(version), pr.base.sha)
+          : undefined,
+        pr.base.sha
+          ? readOptionalAtCommit(api, chineseReleaseNotesPath(version), pr.base.sha)
+          : undefined,
       ]);
-      return { version, cache, chinese };
+      return mergeNotesSnapshots({ version, cache, chinese }, recovered, {
+        version,
+        cache: baseCache,
+        chinese: baseChinese,
+      });
     }
   }
+}
+
+/** Recover snapshots only from this canonical workflow's trusted main runs, including earlier rerun attempts. */
+export async function findNotesSnapshotArtifact(
+  api: GitHubRequest,
+  currentRun: number,
+): Promise<{ runId: number; name: string } | undefined> {
+  assert.ok(Number.isSafeInteger(currentRun) && currentRun > 0, 'Invalid current workflow run');
+  const { workflow_runs: runs } = await request<{
+    workflow_runs: Array<
+      WorkflowRun & {
+        path?: string;
+        head_repository?: { full_name: string };
+      }
+    >;
+  }>(api, `${root}/actions/workflows/release-please.yml/runs?branch=main&per_page=30`);
+  for (const run of runs) {
+    if (
+      !Number.isSafeInteger(run.id) ||
+      run.id <= 0 ||
+      run.head_branch !== 'main' ||
+      !['push', 'workflow_dispatch'].includes(run.event) ||
+      run.path !== '.github/workflows/release-please.yml' ||
+      run.head_repository?.full_name !== repository ||
+      (run.id !== currentRun && run.status !== 'completed')
+    )
+      continue;
+    const { artifacts } = await request<{
+      artifacts: Array<{
+        id: number;
+        name: string;
+        expired: boolean;
+        size_in_bytes: number;
+      }>;
+    }>(api, `${root}/actions/runs/${run.id}/artifacts?per_page=100`);
+    const artifact = artifacts
+      .filter(
+        item =>
+          !item.expired &&
+          item.size_in_bytes <= 1_000_000 &&
+          /^release-notes-snapshot-\d+$/.test(item.name),
+      )
+      .sort((a, b) => b.id - a.id)[0];
+    if (artifact) return { runId: run.id, name: artifact.name };
+  }
+  return undefined;
 }
 
 async function readAtCommit(api: GitHubRequest, filename: string, sha: string): Promise<string> {
@@ -213,10 +276,6 @@ export async function releaseNotesContext(api: GitHubRequest, english: string): 
       match => Number(match[1]),
     ),
   );
-  assert.ok(
-    commits.length + numbers.size <= 50,
-    'Too many release references for automatic generation',
-  );
   const prs: Array<{
     number: number;
     title: string;
@@ -224,10 +283,10 @@ export async function releaseNotesContext(api: GitHubRequest, english: string): 
     merged_at?: string;
     base?: { ref: string; repo?: { full_name: string } };
   }> = [];
-  for (const sha of commits) {
+  for (const sha of commits.slice(0, 50)) {
     prs.push(...(await request<typeof prs>(api, `${root}/commits/${sha}/pulls`)));
   }
-  for (const number of numbers) {
+  for (const number of [...numbers].slice(0, Math.max(0, 50 - commits.length))) {
     assert.ok(Number.isSafeInteger(number) && number > 0, 'Invalid source PR number');
     prs.push(await request<(typeof prs)[number]>(api, `${root}/pulls/${number}`));
   }
@@ -279,8 +338,10 @@ async function synchronizePullRequest(
   const resolved = await resolveReleaseNotes(
     manifest.version,
     changelog,
-    currentChinese ?? previous?.chinese,
-    currentCache ?? previous?.cache,
+    [previous?.chinese, ...(previous?.chineseAlternatives ?? []), currentChinese].filter(
+      (item): item is string => item !== undefined,
+    ),
+    previous?.cache ?? currentCache,
     options.generateNotes
       ? async input =>
           options.generateNotes!({
@@ -309,13 +370,13 @@ async function synchronizePullRequest(
       chineseNotes,
     },
   );
-  const notes = resolved.cache
-    ? {
-        version: manifest.version,
-        changelog: updated.changelog,
-        chinese: readChineseReleaseNotes(manifest.version, updated.changelog, chineseNotes),
-      }
-    : undefined;
+  const notes = {
+    version: manifest.version,
+    changelog: updated.changelog,
+    chinese: readChineseReleaseNotes(manifest.version, updated.changelog, chineseNotes),
+  };
+  // Validate the complete description before any document write or CI dispatch.
+  renderReleasePullRequestBody(pr.body ?? '', notes);
   const paths: Record<keyof ReleaseDocuments, string> = {
     changelog: 'CHANGELOG.md',
     chineseChangelog: 'CHANGELOG.zh.md',
@@ -477,8 +538,21 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   assert.equal(process.env.GITHUB_REF, 'refs/heads/main', 'Run release automation only from main');
   const api = createGitHubRequest(process.env.GH_TOKEN ?? '');
   const cachePath = process.env.RELEASE_NOTES_CACHE_PATH;
-  if (process.argv[2] === '--draft') {
-    const snapshot = await draftExistingReleasePullRequest(api, Boolean(cachePath));
+  if (process.argv[2] === '--snapshot-run') {
+    const artifact = await findNotesSnapshotArtifact(api, Number(process.env.GITHUB_RUN_ID));
+    assert.ok(process.env.GITHUB_OUTPUT, 'GITHUB_OUTPUT is required');
+    await appendFile(
+      process.env.GITHUB_OUTPUT,
+      `run_id=${artifact?.runId ?? ''}\nartifact_name=${artifact?.name ?? ''}\n`,
+    );
+  } else if (process.argv[2] === '--draft') {
+    let restored: NotesSnapshot | undefined;
+    if (process.env.RELEASE_NOTES_RESTORED_CACHE_PATH) {
+      restored = parseNotesSnapshot(
+        await readFile(process.env.RELEASE_NOTES_RESTORED_CACHE_PATH, 'utf8'),
+      );
+    }
+    const snapshot = await draftExistingReleasePullRequest(api, Boolean(cachePath), restored);
     if (cachePath) await writeFile(cachePath, JSON.stringify(snapshot ?? null), { mode: 0o600 });
   } else {
     if (process.env.RELEASE_CREATED === 'true') {
@@ -494,8 +568,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       'Expected at most one root-package release PR',
     );
     const snapshotText = prs.length && cachePath ? await readFile(cachePath, 'utf8') : 'null';
-    assert.ok(snapshotText.length <= 200_000, 'Release notes snapshot is too large');
-    const notesSnapshot = JSON.parse(snapshotText) as NotesSnapshot | undefined;
+    const notesSnapshot = parseNotesSnapshot(snapshotText);
     const apiKey = process.env.RELEASE_NOTES_API_KEY;
     const generateNotes: NotesGenerator | undefined = apiKey
       ? input =>

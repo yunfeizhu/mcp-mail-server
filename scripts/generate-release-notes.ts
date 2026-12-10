@@ -34,9 +34,77 @@ export interface NotesSnapshot {
   version: string;
   cache?: string;
   chinese?: string;
+  chineseAlternatives?: string[];
 }
 
 const maxBody = 40_000;
+const maxCacheLength = 4 * maxBody + 2000;
+export const maxSnapshotLength = 1_000_000;
+
+function serializeNotesCache(cache: NotesCache): string {
+  const text = JSON.stringify(cache, null, 2) + '\n';
+  assert.ok(text.length <= maxCacheLength, 'Release notes cache is too large');
+  return text;
+}
+
+/** Restore only bounded note data, never executable artifacts or workflow configuration. */
+export function parseNotesSnapshot(text: string): NotesSnapshot | undefined {
+  assert.ok(text.length <= maxSnapshotLength, 'Release notes snapshot is too large');
+  const value = JSON.parse(text) as NotesSnapshot | null;
+  if (!value) return undefined;
+  chineseReleaseNotesPath(value.version);
+  for (const field of [value.cache, value.chinese]) {
+    assert.ok(field === undefined || typeof field === 'string', 'Invalid snapshot note text');
+  }
+  assert.ok(
+    value.chineseAlternatives === undefined ||
+      (Array.isArray(value.chineseAlternatives) &&
+        value.chineseAlternatives.length <= 5 &&
+        value.chineseAlternatives.every(item => typeof item === 'string')),
+    'Invalid snapshot alternatives',
+  );
+  return value;
+}
+
+/** Prefer current PR edits; recover saved edits when the branch only contains the main baseline. */
+export function mergeNotesSnapshots(
+  current: NotesSnapshot,
+  recovered?: NotesSnapshot,
+  baseline?: NotesSnapshot,
+): NotesSnapshot {
+  if (recovered?.version !== current.version) return current;
+  const editedChinese = current.chinese !== undefined && current.chinese !== baseline?.chinese;
+  const candidates = [
+    ...new Set(
+      [
+        ...(editedChinese ? [current.chinese] : []),
+        recovered.chinese,
+        ...(recovered.chineseAlternatives ?? []),
+        current.chinese,
+      ].filter((item): item is string => item !== undefined),
+    ),
+  ].slice(0, 5);
+  return {
+    version: current.version,
+    cache:
+      current.cache !== undefined && current.cache !== baseline?.cache
+        ? current.cache
+        : (recovered.cache ?? current.cache),
+    chinese: candidates[0],
+    chineseAlternatives: candidates.slice(1),
+  };
+}
+
+/** Budget the serialized prompt, retaining the complete English list and only fitting PR context. */
+export function budgetNotesInput(input: NotesInput): NotesInput {
+  const result: NotesInput = { ...input, context: [] };
+  assert.ok(JSON.stringify(result).length <= 100_000, 'Release notes input is too large');
+  for (const item of input.context ?? []) {
+    const context = [...result.context!, item];
+    if (JSON.stringify({ ...result, context }).length <= 100_000) result.context = context;
+  }
+  return result;
+}
 
 export function bilingualNotesPath(version: string): string {
   return chineseReleaseNotesPath(version).replace(/\.zh\.md$/, '.json');
@@ -60,8 +128,15 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
     );
     assert.doesNotMatch(
       body,
-      /^#{1,2}(?:\s|$)|<!--|-->|<\/?(?:script|details|summary)\b/gim,
-      'Generated notes cannot inject release headings or managed HTML',
+      /^#{1,2}(?:\s|$)|`{3,}|~{3,}|<!--|-->|<\/?(?:script|details|summary)\b/gim,
+      'Generated notes cannot contain release headings, code fences, or managed HTML',
+    );
+    assert.ok(
+      Array.from(body).every(character => {
+        const code = character.charCodeAt(0);
+        return code >= 32 || code === 9 || code === 10 || code === 13;
+      }),
+      'Generated notes cannot contain control characters',
     );
     assert.equal(
       body.match(/^[-*] /gm)?.length,
@@ -83,14 +158,14 @@ export function validateBilingualNotes(source: string, value: unknown): Bilingua
 export async function resolveReleaseNotes(
   version: string,
   changelog: string,
-  chinese: string | undefined,
+  chinese: string | readonly string[] | undefined,
   cacheText: string | undefined,
   generate?: NotesGenerator,
 ): Promise<{ changelog: string; chinese: string; cache?: string }> {
   const input = englishRelease(version, changelog);
   let cache: NotesCache | undefined;
   if (cacheText) {
-    assert.ok(cacheText.length <= 2 * maxBody + 1000, 'Release notes cache is too large');
+    assert.ok(cacheText.length <= maxCacheLength, 'Release notes cache is too large');
     const candidate = JSON.parse(cacheText) as NotesCache;
     assert.equal(candidate.version, version, 'Cached release version must match');
     assert.match(candidate.inputFingerprint, /^[a-f0-9]{64}$/, 'Invalid cached input fingerprint');
@@ -98,31 +173,35 @@ export async function resolveReleaseNotes(
       candidate.inputFingerprint === input.fingerprint ||
       normalizeReleaseBody(candidate.english) === normalizeReleaseBody(input.body)
     ) {
-      validateBilingualNotes(input.body, candidate);
-      cache = candidate;
+      cache = {
+        version,
+        inputFingerprint: candidate.inputFingerprint,
+        ...validateBilingualNotes(input.body, candidate),
+      };
     }
   }
 
   let targetChangelog = cache
     ? replaceEnglishReleaseBody(version, changelog, cache.english)
     : changelog;
-  if (chinese) {
+  const candidates = typeof chinese === 'string' ? [chinese] : (chinese ?? []);
+  for (const candidate of candidates) {
     try {
-      const body = readChineseReleaseNotes(version, targetChangelog, chinese);
-      if (cache) cache.chinese = body;
+      readChineseReleaseNotes(version, targetChangelog, candidate);
       return {
         changelog: targetChangelog,
-        chinese,
-        ...(cache ? { cache: JSON.stringify(cache, null, 2) + '\n' } : {}),
+        chinese: candidate,
+        ...(cache ? { cache: serializeNotesCache(cache) } : {}),
       };
     } catch {
       // Changed input or edited English needs a fresh, matching Chinese draft.
     }
-  } else if (cache) {
+  }
+  if (!candidates.length && cache) {
     return {
       changelog: targetChangelog,
       chinese: createChineseReleaseNotes(version, targetChangelog, cache.chinese),
-      cache: JSON.stringify(cache, null, 2) + '\n',
+      cache: serializeNotesCache(cache),
     };
   }
 
@@ -159,7 +238,7 @@ export async function resolveReleaseNotes(
   return {
     changelog: targetChangelog,
     chinese: createChineseReleaseNotes(version, targetChangelog, generated.chinese),
-    cache: JSON.stringify(cache, null, 2) + '\n',
+    cache: serializeNotesCache(cache),
   };
 }
 
@@ -183,8 +262,7 @@ export function createNotesGenerator(
   assert.ok(model.trim() && model.length < 200, 'Invalid release notes model');
   return async input => {
     assert.ok(input.english.length <= maxBody, 'Release notes input is too large');
-    const prompt = JSON.stringify(input);
-    assert.ok(prompt.length <= 100_000, 'Release notes context is too large');
+    const prompt = JSON.stringify(budgetNotesInput(input));
     const response = await request(endpoint, {
       method: 'POST',
       redirect: 'error',

@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   bilingualNotesPath,
+  budgetNotesInput,
   createNotesGenerator,
   resolveReleaseNotes,
   validateBilingualNotes,
+  parseNotesSnapshot,
+  mergeNotesSnapshots,
 } from '../scripts/generate-release-notes';
 import {
   createChineseReleaseNotes,
@@ -59,7 +62,7 @@ test('unchanged raw or enhanced English reuses generated drafts and retains loca
       throw new Error('Must reuse unchanged notes');
     });
     assert.match(result.chinese, /便于人工审核后发送/);
-    assert.match(JSON.parse(result.cache!).chinese, /便于人工审核后发送/);
+    assert.equal(JSON.parse(result.cache!).chinese, notes.chinese);
   }
   const restored = await resolveReleaseNotes('2.2.0', changelog, undefined, first.cache);
   assert.equal(restored.chinese, first.chinese);
@@ -152,7 +155,7 @@ test('cache corruption, another version and oversized cache never silently overw
     '{invalid',
     JSON.stringify({ ...JSON.parse(first.cache!), version: '3.0.0' }),
     JSON.stringify({ ...JSON.parse(first.cache!), inputFingerprint: 'invalid' }),
-    'x'.repeat(81_001),
+    'x'.repeat(162_001),
   ])
     await assert.rejects(resolveReleaseNotes('2.2.0', changelog, first.chinese, cache));
 });
@@ -166,6 +169,9 @@ test('generated notes reject omissions, added links, release-heading injection a
     { ...notes, chinese: notes.english },
     { ...notes, english: '## [9.0.0]\n\n' + notes.english },
     { ...notes, chinese: notes.chinese + '\n<!-- release-notes:end -->' },
+    { ...notes, english: '```text\n' + notes.english + '\n```' },
+    { ...notes, english: '~~~text\n' + notes.english + '\n~~~' },
+    { ...notes, english: notes.english + '\0' },
   ])
     assert.throws(() => validateBilingualNotes(raw, bad));
 });
@@ -240,8 +246,71 @@ test('invalid provider configuration and oversized requests fail before any netw
     generator({ version: '2.2.0', english: 'x'.repeat(40_001) }),
     /input is too large/,
   );
-  await assert.rejects(
-    generator({ version: '2.2.0', english: raw, context: ['x'.repeat(100_001)] }),
-    /context is too large/,
+});
+
+test('the prompt budget preserves the complete change list while dropping overflowing escaped context', () => {
+  const english = raw + 'x'.repeat(35_000);
+  const input = {
+    version: '2.2.0',
+    english,
+    context: Array.from({ length: 30 }, (_, number) => ({
+      number,
+      title: 'PR title',
+      body: '\n"\\'.repeat(1300),
+    })),
+  };
+  const fitted = budgetNotesInput(input);
+  assert.equal(fitted.english, english);
+  assert.ok(fitted.context!.length > 0 && fitted.context!.length < input.context.length);
+  assert.ok(JSON.stringify(fitted).length <= 100_000);
+});
+
+test('manual Chinese links are retained over repeated refreshes without poisoning the model cache', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => notes,
   );
+  const edited = first.chinese + '\n[维护者补充](https://example.com/review)\n';
+  const second = await resolveReleaseNotes('2.2.0', changelog, edited, first.cache);
+  const third = await resolveReleaseNotes('2.2.0', changelog, second.chinese, second.cache);
+  assert.equal(third.chinese, edited);
+  assert.equal(JSON.parse(third.cache!).chinese, notes.chinese);
+});
+
+test('Chinese candidates are selected by final English provenance, preferring fresh PR edits', async () => {
+  const first = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    undefined,
+    undefined,
+    async () => notes,
+  );
+  const edited = first.chinese.replace('供检查后再发送', '保留人工核对的修订');
+  const stale = createChineseReleaseNotes('2.2.0', changelog, notes.chinese);
+  const preferred = await resolveReleaseNotes(
+    '2.2.0',
+    changelog,
+    [edited, first.chinese],
+    first.cache,
+  );
+  assert.equal(preferred.chinese, edited);
+  const fallback = await resolveReleaseNotes('2.2.0', changelog, [stale, edited], first.cache);
+  assert.equal(fallback.chinese, edited);
+});
+
+test('snapshot restoration prefers PR edits, recovers main-baseline replacements, and rejects foreign versions', () => {
+  const old = { version: '2.2.0', cache: 'main-cache', chinese: 'main-Chinese' };
+  const saved = { version: '2.2.0', cache: 'edited-cache', chinese: 'edited-Chinese' };
+  const recovered = mergeNotesSnapshots(old, saved, old);
+  assert.equal(recovered.cache, saved.cache);
+  assert.equal(recovered.chinese, saved.chinese);
+  const fresh = mergeNotesSnapshots({ ...old, chinese: 'new PR edit' }, saved, old);
+  assert.equal(fresh.chinese, 'new PR edit');
+  assert.deepEqual(mergeNotesSnapshots(old, { ...saved, version: '3.0.0' }, old), old);
+  assert.deepEqual(parseNotesSnapshot(JSON.stringify(recovered)), recovered);
+  assert.equal(parseNotesSnapshot('null'), undefined);
+  assert.throws(() => parseNotesSnapshot('{"version":"../unsafe"}'), /stable/);
 });
