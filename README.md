@@ -456,6 +456,21 @@ Maintainers must enable Actions-created PRs and configure the npm trusted publis
 <!-- release-notes:start -->
 
 <details open>
+<summary><strong>v2.2.0</strong> — 2026-12-10</summary>
+
+### Features
+
+- add create_draft tool for saving IMAP drafts ([8ae80f1](https://github.com/yunfeizhu/mcp-mail-server/commit/8ae80f105edff3ad9c57901f2b02a7a069ce36a1))
+
+### Bug Fixes
+
+- preserve Unicode bodies and detect special-use mailboxes ([9ed5f83](https://github.com/yunfeizhu/mcp-mail-server/commit/9ed5f83945f99cae07c0358357394483a156bb79))
+
+</details>
+
+<!-- release-notes:end -->
+
+<details>
 <summary><strong>v2.1.3</strong> — 2026-11-13</summary>
 
 ### Bug Fixes
@@ -463,8 +478,6 @@ Maintainers must enable Actions-created PRs and configure the npm trusted publis
 - upgrade mail dependencies for address parsing security ([384afd6](https://github.com/yunfeizhu/mcp-mail-server/commit/384afd6f838922246316f2788e158af726624494))
 
 </details>
-
-<!-- release-notes:end -->
 
 <details>
 <summary><strong>v2.1.2</strong> — 2026-10-16</summary>

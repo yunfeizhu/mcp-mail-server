@@ -456,6 +456,23 @@ GitHub Actions 会在每次推送分支和提交 PR 时，通过 Node.js 22、24
 <!-- release-notes:start -->
 
 <details open>
+<summary><strong>v2.2.0</strong> — 2026-12-10</summary>
+
+<!-- release-source-sha256: f034c5d30b68fb9d7e4c0d7d8c210123a5d18fb0c6700247bc236aeebf435eed -->
+
+### 新功能
+
+- 新增 create_draft 工具，用于保存 IMAP 草稿 ([8ae80f1](https://github.com/yunfeizhu/mcp-mail-server/commit/8ae80f105edff3ad9c57901f2b02a7a069ce36a1))
+
+### 问题修复
+
+- 保留 Unicode 正文并检测特殊用途邮箱 ([9ed5f83](https://github.com/yunfeizhu/mcp-mail-server/commit/9ed5f83945f99cae07c0358357394483a156bb79))
+
+</details>
+
+<!-- release-notes:end -->
+
+<details>
 <summary><strong>v2.1.3</strong> — 2026-11-13</summary>
 
 <!-- release-source-sha256: 986d3c99ee3f61dc95ada0019defb8e00a31abcd0cd6a820204a5c948c305d86 -->
@@ -465,8 +482,6 @@ GitHub Actions 会在每次推送分支和提交 PR 时，通过 Node.js 22、24
 - 将 Nodemailer 升级到 `10.5.0`、MailParser 升级到 `3.14.3`，移除 Nodemailer 9.x。修复嵌套注释和地址组分号导致的收件人误解析；邮箱地址本身含有 `<` 或 `>` 时会在发送前被拒绝，避免 SMTP 库静默改写。普通的 `显示名 <邮箱>` 写法不受影响。([384afd6](https://github.com/yunfeizhu/mcp-mail-server/commit/384afd6f838922246316f2788e158af726624494))
 
 </details>
-
-<!-- release-notes:end -->
 
 <details>
 <summary><strong>v2.1.2</strong> — 2026-10-16</summary>

@@ -1,0 +1,6 @@
+{
+  "version": "2.2.0",
+  "inputFingerprint": "43f8fe29320dd0cab749f502cabca36e62042f498a70a424590bdfa8c4d4fa15",
+  "english": "### Features\n\n- add create_draft tool for saving IMAP drafts ([8ae80f1](https://github.com/yunfeizhu/mcp-mail-server/commit/8ae80f105edff3ad9c57901f2b02a7a069ce36a1))\n\n### Bug Fixes\n\n- preserve Unicode bodies and detect special-use mailboxes ([9ed5f83](https://github.com/yunfeizhu/mcp-mail-server/commit/9ed5f83945f99cae07c0358357394483a156bb79))",
+  "chinese": "### 新功能\n\n- 新增 create_draft 工具，用于保存 IMAP 草稿 ([8ae80f1](https://github.com/yunfeizhu/mcp-mail-server/commit/8ae80f105edff3ad9c57901f2b02a7a069ce36a1))\n\n### 问题修复\n\n- 保留 Unicode 正文并检测特殊用途邮箱 ([9ed5f83](https://github.com/yunfeizhu/mcp-mail-server/commit/9ed5f83945f99cae07c0358357394483a156bb79))"
+}
