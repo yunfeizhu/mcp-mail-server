@@ -68,6 +68,7 @@ await run(
     path.join(projectRoot, 'test', 'bundle-size.test.ts'),
     path.join(projectRoot, 'test', 'upload-codecov.test.ts'),
     path.join(projectRoot, 'test', 'release.test.ts'),
+    path.join(projectRoot, 'test', 'generate-release-notes.test.ts'),
     path.join(projectRoot, 'test', 'server-smoke.test.ts'),
   ],
   'Test suite',

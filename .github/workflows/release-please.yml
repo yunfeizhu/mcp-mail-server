@@ -23,6 +23,8 @@ jobs:
       issues: write
       pull-requests: write
       actions: write
+    env:
+      RELEASE_NOTES_CACHE_PATH: ${{ runner.temp }}/release-notes-cache.json
     steps:
       - name: Check out trusted main scripts
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -56,3 +58,6 @@ jobs:
           RELEASE_CREATED: ${{ steps.release.outputs.release_created }}
           RELEASE_TAG: ${{ steps.release.outputs.tag_name }}
           RELEASE_SHA: ${{ steps.release.outputs.sha }}
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          RELEASE_NOTES_BASE_URL: ${{ vars.RELEASE_NOTES_BASE_URL || 'https://api.deepseek.com' }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL || 'deepseek-flash' }}

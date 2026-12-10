@@ -7,6 +7,9 @@ import {
   createGitHubRequest,
   draftExistingReleasePullRequest,
   dispatchNpmPublication,
+  GitHubResponseError,
+  renderReleasePullRequestBody,
+  releaseNotesContext,
   type GitHubRequest,
 } from '../scripts/complete-release';
 import {
@@ -19,6 +22,7 @@ import {
   synchronizeReleaseDocuments as synchronizeRaw,
   type ReleaseDocuments,
 } from '../scripts/release-notes';
+import { resolveReleaseNotes } from '../scripts/generate-release-notes';
 import { verifyReleaseMetadata } from '../scripts/verify-release';
 
 const root = '/repos/yunfeizhu/mcp-mail-server';
@@ -483,6 +487,8 @@ function releaseApi(
     previousRun?: boolean;
     graphQLError?: boolean;
     chineseNotes?: string | null;
+    notesCache?: string;
+    readFailure?: number;
   } = {},
 ) {
   const source = options.alreadySynchronized ?? documents();
@@ -500,7 +506,10 @@ function releaseApi(
     files[chineseReleaseNotesPath('2.1.1')] =
       options.chineseNotes ?? createChineseReleaseNotes('2.1.1', source.changelog, chineseBody);
   }
+  if (options.notesCache) files['release-notes/2.1.1.json'] = options.notesCache;
   let sha = initialSha;
+  let pullBody =
+    ':robot: Release\n---\n\n## [2.1.1] - 2026-10-14\n\n- Original summary\n\n---\nThis PR was generated with [Release Please](https://github.com/googleapis/release-please).';
   let draft = !options.existingReady;
   let pullReads = 0;
   let dispatched = false;
@@ -520,6 +529,10 @@ function releaseApi(
       return [{ number: 19 }];
     }
     if (route === `${root}/pulls/19`) {
+      if (method === 'PATCH') {
+        pullBody = (body as { body: string }).body;
+        return {};
+      }
       pullReads++;
       if (options.moveBeforeWrite && pullReads === 2) {
         sha = concurrentSha;
@@ -529,6 +542,7 @@ function releaseApi(
         node_id: 'PR_test',
         state: 'open',
         draft,
+        body: pullBody,
         user: { login: options.bot === false ? 'contributor' : 'github-actions[bot]' },
         labels: [{ name: 'autorelease: pending' }],
         base: { ref: 'main', repo: { full_name: 'yunfeizhu/mcp-mail-server' } },
@@ -552,12 +566,21 @@ function releaseApi(
       const [filename, ref] = route.slice(`${root}/contents/`.length).split('?ref=');
       assert.equal(ref, initialSha, 'Read files only from the immutable PR head');
       if (!(filename in files)) {
-        throw new Error('GitHub GET failed (404)');
+        throw new GitHubResponseError(options.readFailure ?? 404, method, route);
       }
       return {
         type: 'file',
         encoding: 'base64',
         content: Buffer.from(files[filename]).toString('base64'),
+      };
+    }
+    if (route === `${root}/pulls/17`) {
+      return {
+        number: 17,
+        title: 'Fix reply prefixes',
+        body: 'Normalize repeated full-width reply prefixes.',
+        merged_at: '2026-10-14T00:00:00Z',
+        base: { ref: 'main', repo: { full_name: 'yunfeizhu/mcp-mail-server' } },
       };
     }
     if (route === `${root}/git/commits/${initialSha}`) {
@@ -605,6 +628,173 @@ function releaseApi(
 }
 
 const fastWait = { attempts: 2, sleep: async () => {} };
+
+const generatedDraft = {
+  english:
+    '### Bug Fixes\n\n- **mail:** Normalize repeated reply prefixes while retaining the original subject. ([#17](https://github.com/yunfeizhu/mcp-mail-server/pull/17))',
+  chinese:
+    '### 修复\n\n- **mail:** 规范化重复的回复主题前缀，并保留原始主题内容。([#17](https://github.com/yunfeizhu/mcp-mail-server/pull/17))',
+};
+
+test('automatic bilingual notes and their sources are committed with all summaries before CI and readiness', async () => {
+  const fixture = releaseApi({ chineseNotes: null, existingReady: true });
+  let generations = 0;
+  await completeReleasePullRequest(fixture.api, 19, {
+    ...fastWait,
+    generateNotes: async input => {
+      generations++;
+      assert.equal(input.version, '2.1.1');
+      assert.deepEqual(input.context, [
+        {
+          number: 17,
+          title: 'Fix reply prefixes',
+          body: 'Normalize repeated full-width reply prefixes.',
+        },
+      ]);
+      return generatedDraft;
+    },
+  });
+  assert.equal(generations, 1);
+  assert.equal(fixture.isDraft(), false);
+  const tree = fixture.calls.find(call => call.route === `${root}/git/trees`)!.body as {
+    tree: { path: string }[];
+  };
+  assert.deepEqual(
+    tree.tree.map(entry => entry.path).sort(),
+    [
+      'CHANGELOG.md',
+      'CHANGELOG.zh.md',
+      'README.md',
+      'README-zh.md',
+      'release-notes/2.1.1.json',
+      'release-notes/2.1.1.zh.md',
+    ].sort(),
+  );
+  const bodyUpdate = fixture.calls.find(
+    call => call.route === `${root}/pulls/19` && call.method === 'PATCH',
+  )!;
+  assert.match((bodyUpdate.body as { body: string }).body, /### English/);
+  assert.match((bodyUpdate.body as { body: string }).body, /### 简体中文/);
+  const ci = fixture.calls.findIndex(call => call.route.endsWith('/ci.yml/dispatches'));
+  assert.ok(fixture.calls.indexOf(bodyUpdate) > ci);
+  assert.equal(fixture.calls.at(-1)!.route, '/graphql');
+});
+
+test('a preflight snapshot survives Release Please rebuilding the branch without model calls', async () => {
+  const resolved = await resolveReleaseNotes(
+    '2.1.1',
+    englishNotes(),
+    undefined,
+    undefined,
+    async () => generatedDraft,
+  );
+  const before = releaseApi({
+    notesCache: resolved.cache,
+    chineseNotes: resolved.chinese,
+    existingReady: true,
+  });
+  const snapshot = await draftExistingReleasePullRequest(before.api, true);
+  assert.equal(before.isDraft(), true);
+  assert.equal(snapshot?.cache, resolved.cache);
+  const rebuilt = releaseApi({ chineseNotes: null });
+  await completeReleasePullRequest(rebuilt.api, 19, {
+    ...fastWait,
+    notesSnapshot: snapshot,
+    generateNotes: async () => {
+      throw new Error('Unchanged notes must not call the model');
+    },
+  });
+  assert.equal(rebuilt.isDraft(), false);
+  assert.ok(!rebuilt.calls.some(call => call.route === `${root}/pulls/17`));
+});
+
+test('provider failure or GitHub read errors keep the release draft without partial document writes', async () => {
+  for (const readFailure of [undefined, 403, 503]) {
+    const fixture = releaseApi({ chineseNotes: null, existingReady: true, readFailure });
+    let generations = 0;
+    await assert.rejects(
+      completeReleasePullRequest(fixture.api, 19, {
+        ...fastWait,
+        generateNotes: async () => {
+          generations++;
+          throw new Error('Model unavailable');
+        },
+      }),
+      /Model unavailable|failed \(403\)|failed \(503\)/,
+    );
+    assert.equal(generations, readFailure ? 0 : 1);
+    assert.equal(fixture.isDraft(), true);
+    assert.ok(!fixture.calls.some(call => call.route.includes('/git/')));
+    assert.ok(!fixture.calls.some(call => call.route.endsWith('/ci.yml/dispatches')));
+  }
+});
+
+test('source context only includes associated merged PRs targeting this repository main', async () => {
+  const sha = 'd'.repeat(40);
+  const source = `- Add feature ([commit](https://github.com/yunfeizhu/mcp-mail-server/commit/${sha}))`;
+  const base = { ref: 'main', repo: { full_name: 'yunfeizhu/mcp-mail-server' } };
+  const context = await releaseNotesContext(async route => {
+    assert.equal(route, `${root}/commits/${sha}/pulls`);
+    return [
+      { number: 30, title: 'Drafts', body: 'Save without sending', merged_at: '2026-12-10', base },
+      { number: 31, title: 'Unmerged', body: 'not included', merged_at: null, base },
+      {
+        number: 32,
+        title: 'Other repo',
+        merged_at: '2026-12-10',
+        base: { ...base, repo: { full_name: 'other/repo' } },
+      },
+      { number: 33, title: 'Other branch', merged_at: '2026-12-10', base: { ...base, ref: 'dev' } },
+    ];
+  }, source);
+  assert.deepEqual(context, [{ number: 30, title: 'Drafts', body: 'Save without sending' }]);
+});
+
+test('model generation cannot write documents or update the PR body after its head changed', async () => {
+  const fixture = releaseApi({ chineseNotes: null, moveBeforeWrite: true });
+  await assert.rejects(
+    completeReleasePullRequest(fixture.api, 19, {
+      ...fastWait,
+      generateNotes: async () => generatedDraft,
+    }),
+    /changed during documentation generation/,
+  );
+  assert.equal(fixture.isDraft(), true);
+  assert.ok(!fixture.calls.some(call => call.route.includes('/git/')));
+  assert.ok(
+    !fixture.calls.some(call => call.route === `${root}/pulls/19` && call.method === 'PATCH'),
+  );
+});
+
+test('model API credentials are scoped only to trusted main release preparation', async () => {
+  const workflow = await readFile(
+    new URL('../.github/workflows/release-please.yml', import.meta.url),
+    'utf8',
+  );
+  assert.match(workflow, /github.ref == 'refs\/heads\/main'/);
+  assert.match(workflow, /RELEASE_NOTES_API_KEY: \$\{\{ secrets.RELEASE_NOTES_API_KEY \}\}/);
+  assert.match(workflow, /RELEASE_NOTES_CACHE_PATH: \$\{\{ runner.temp \}\}/);
+  for (const name of ['ci.yml', 'publish-npm.yml', 'preview-package.yml']) {
+    const text = await readFile(new URL(`../.github/workflows/${name}`, import.meta.url), 'utf8');
+    assert.doesNotMatch(text, /RELEASE_NOTES_API_KEY/);
+  }
+});
+
+test('bilingual release PR rendering keeps the version envelope and footer, and refuses human-only bodies', () => {
+  const body =
+    ':robot: Release\n---\n\nold notes\n\n---\nThis PR was generated with [Release Please](https://github.com/googleapis/release-please).\nMaintainer footer';
+  const notes = { version: '2.1.1', changelog: englishNotes(), chinese: chineseBody };
+  const rendered = renderReleasePullRequestBody(body, notes);
+  assert.match(rendered, /^:robot: Release\n---\n\n## \[2\.1\.1\]/);
+  assert.match(rendered, /#### Bug Fixes/);
+  assert.match(rendered, /#### 修复/);
+  assert.ok(rendered.endsWith('Maintainer footer'));
+  assert.equal(renderReleasePullRequestBody(rendered, notes), rendered);
+  assert.throws(
+    () => renderReleasePullRequestBody('Handwritten description', notes),
+    /do not overwrite/,
+  );
+});
 
 test('missing, stale, or untranslated sources keep release PRs in draft without documentation writes or CI dispatch', async () => {
   for (const chineseNotes of [

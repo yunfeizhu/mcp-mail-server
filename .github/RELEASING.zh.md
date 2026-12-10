@@ -49,33 +49,37 @@ PR 构建只有只读令牌，不提供仓库 secret。独立的 `workflow_run` 
 
 ## 准备一个版本
 
-1. 正常合并业务 PR，提交信息遵守 [Conventional Commits](https://www.conventionalcommits.org/)：`fix:` 自动生成补丁版，`feat:` 生成次版本，`!` 或 `BREAKING CHANGE:` 生成主版本。Squash 合并时，PR 标题也要遵守该格式。仅文档或 CI 变更不会独立触发发版。
-2. **Prepare release** 自动创建或更新一个草稿发布 PR。Release Please 修改 `package.json`、`package-lock.json`、`CHANGELOG.md` 和 `.release-please-manifest.json`；来自可信 `main` 的脚本只把发布分支作为数据读取，在一个不强制推送的原子提交中同步 `CHANGELOG.zh.md`、`README.md` 和 `README-zh.md`。
-3. 在 `main` 中维护审核过的 `release-notes/X.Y.Z.zh.md` 中文发布说明，具体步骤见下文。缺失、未翻译或对应的英文内容已变化时，发布 PR 会保持草稿，不再把英文描述直接复制进中文文件。
-4. 流水线显式触发发布分支的只读 CI，等待最终提交通过后才把 PR 改为可评审。检查失败或提交并发变化时仍保持草稿。审核版本与发布说明，**决定发布时才合并发布 PR**；不合并就不会发布。
-5. 下一次 `main` 流水线创建版本标签和 GitHub Release，核对标签对应提交，再显式从该标签触发 npm 发布。在 Actions 查看 **Prepare release** 和 **Publish to npm**；只有最后的 publish 任务具备 npm OIDC 权限。
+1. 正常合并业务 PR，提交信息遵守 [Conventional Commits](https://www.conventionalcommits.org/)：`fix:` 生成补丁版，`feat:` 生成次版本，`!` 或 `BREAKING CHANGE:` 生成主版本。仅文档或 CI 变更不会独立触发发版。
+2. **Prepare release** 创建或更新一个草稿发布 PR。Release Please 更新版本号、锁文件、manifest 和原始英文变更清单。可信 `main` 脚本先缓存已有双语说明，再刷新发布分支，避免分支重建丢失文案。
+3. 变更清单新增或变化时，模型根据英文清单和对应已合并 PR 的标题、描述生成英文说明及对应中文。说明、来源文件、两份 Changelog 和两份 README 的版本摘要在同一个非强制推送的原子提交中更新。无需先单独提中文说明 PR。
+4. 流水线显式触发发布分支的只读 CI，等待最终提交通过后，将双语说明同步到发布 PR 正文，再把 PR 改为可评审。模型、格式、校验或 CI 失败，以及提交并发变化，都会使 PR 保持草稿。
+5. 审核最终文案、版本和检查结果，**决定发布时才合并发布 PR**。下一次 `main` 流水线创建版本标签和双语 GitHub Release，再从该标签触发 npm 发布。不合并发布 PR 就不会发布。
 
-`GITHUB_TOKEN` 产生的推送不能可靠触发后续流水线，所以 CI 和 npm 发布都使用显式触发，不需要额外的个人访问令牌。中文正文使用仓库中审核过的版本化 Markdown，不再依赖分类标题替换，也不调用外部翻译服务。历史手写说明和先前自动生成的版本记录会保留。README 自动同步的是版本摘要；功能文档和使用示例仍需随业务 PR 更新。
+`GITHUB_TOKEN` 推送不能可靠触发后续流水线，所以 CI 和 npm 发布都使用显式触发。只有独立的 npm 发布任务申请 OIDC 权限。README 自动同步的是版本摘要；功能用法和示例仍需随业务 PR 更新。历史手写记录及先前版本说明会保留。
 
-无需手动改版本、把发布说明复制到多个文件或打标签；中文正文仍需维护者审核。运行时和冒烟测试直接读取 `package.json`。补齐中文说明或排除工作流故障后，可在 **Actions → Prepare release → Run workflow** 选择 `main` 刷新草稿，或执行 `gh workflow run release-please.yml --ref main`。
+### 一次性配置发布说明模型
 
-### 维护中文发布说明
+在仓库 **Settings → Secrets and variables → Actions** 配置：
 
-在包含待发布版本英文 `CHANGELOG.md` 的 checkout 中，打印模板：
+| 类型           | 名称                     | 值                                                                 |
+| -------------- | ------------------------ | ------------------------------------------------------------------ |
+| Secret         | `RELEASE_NOTES_API_KEY`  | 现有 DeepSeek API Key；不要提交到代码或发布说明                    |
+| Variable，可选 | `RELEASE_NOTES_BASE_URL` | 默认 `https://api.deepseek.com`，也可使用其他 OpenAI 兼容 Base URL |
+| Variable，可选 | `RELEASE_NOTES_MODEL`    | 默认 `deepseek-flash`，可替换为接口实际支持的模型                  |
 
-```bash
-npm run --silent release:notes:zh -- 2.1.2
-```
+接口使用 OpenAI 兼容 Chat Completions 和 JSON 输出，不额外安装 SDK。DeepSeek 的调用费用由现有 API 账号承担。只有可信 `main` 的发版准备步骤接收模型密钥，普通 PR CI、预览包、邮件服务器运行时和 npm 发布任务都不接收它。模型输入仅包含公开变更清单及相关已合并 PR 的文字，不提供 GitHub 写令牌、邮箱凭据或工具执行能力。API 错误响应正文不会写入日志。
 
-第二个参数可指定其他英文 changelog 路径。命令只输出到终端，不会覆盖已有译文。将输出复制到 `release-notes/2.1.2.zh.md`，翻译具体描述，再通过普通 PR 将这个来源文件合入 `main`。来源放在 `main` 才能在 Release Please 重建发布分支时保留，不要分别维护两份自动生成的中文版本段落。
+缺少配置、接口不可用、输出截断或结构不符时，发布 PR 保持草稿；不会把英文直接当成中文，也不会自动合并。配置完成后可运行 **Actions → Prepare release → Run workflow**（选择 `main`），或执行 `gh workflow run release-please.yml --ref main`。
 
-保留首行 `release-source-sha256` 标记，它绑定版本号及当前完整英文说明（包括链接）。只改列表符号、换行格式或发布日期不会使译文过期；新增可发版提交导致英文内容变化时，流水线会停止并保持草稿。必须先审核并更新中文描述，再复制新模板里的标记，不能只改标记绕过翻译审核。
+### 审核与修改生成的说明
 
-每条发布说明都需要维护者审核，确认正文确为中文且翻译准确；协议名、代码片段和 URL 可以保持原样。自动检查只进行基础的 Markdown 清理，并要求每个列表项至少包含一个汉字。它不识别语种，也不评估翻译质量：含汉字的日文、夹杂少量汉字的英文也可能通过，不能把检查通过当作翻译审核完成。
+发布 PR 中会包含 `release-notes/X.Y.Z.json` 双语草稿缓存，以及 `release-notes/X.Y.Z.zh.md` 中文来源文件。来源标记绑定对应英文内容，用于一致性检查，**不代表已经通过人工审核**。自动检查只筛查条目、链接和基本中文字符，不能证明翻译准确，也不能验证模型描述的所有事实。
 
-流水线将审核过的来源统一同步到 `CHANGELOG.zh.md` 和 `README-zh.md`，不再用英文覆盖原译文。发版校验还会检查两处正文、来源标记及来源文件的一致性。从 `2.1.2` 起，来源文件和两处来源标记都是必需的；`2.1.1` 及更早版本仍兼容缺少来源文件与标记的历史说明。
+变更输入未变化时复用已生成说明，不重复调用模型。重新运行、发布日期变化或仅改变列表格式不会要求重写中文；新增可发版提交改变清单时重新生成双语稿。缓存会在 Release Please 重建分支前保存，并在同一个任务中恢复。
 
-初始 manifest 使用已经发布的 `2.1.0`，并以该版本的准备提交作为 bootstrap 起点，避免第一次自动发版重复整个项目历史。之前已合并的回复主题修复会纳入下一个补丁版本；合并这次 CI 配置 PR 本身不会直接发布。
+需要修正中文时，在发布 PR 的 `release-notes/X.Y.Z.zh.md` 中修改正文，保留首行来源标记，然后刷新 **Prepare release**；符合当前英文来源的修改会保留并同步。需要修改英文时，可编辑 JSON 缓存中的 `english` 正文，刷新流程会在输入未变化时保留英文并重新生成对应中文。最终仍需维护者审核这份 PR 的全部变化。
+
+历史手工维护且与英文对应的中文来源继续兼容，不要求为了旧版本调用模型。保留 `npm run --silent release:notes:zh -- X.Y.Z [英文 Changelog 路径]` 作为打印手工模板的备用命令；它不会覆盖文件，也不会自动翻译正文。不要分别编辑自动生成的 README 摘要和 Changelog 中文段落。
 
 ## 重试失败的发布
 
