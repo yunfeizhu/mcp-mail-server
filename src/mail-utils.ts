@@ -253,7 +253,6 @@ function extractTagAttribute(rawTag: string, startPos: number, targetAttr: strin
 export function htmlToPlainText(html: string): string {
   const len = html.length;
   const chunks: string[] = [];
-  let lowerHtml: string | undefined;
   let index = 0;
 
   while (index < len) {
@@ -306,31 +305,14 @@ export function htmlToPlainText(html: string): string {
 
     const isSelfClosing = !isClosing && /\/\s*$/.test(rawTag);
     if (!isClosing && !isSelfClosing && (tagName === 'script' || tagName === 'style')) {
-      if (lowerHtml === undefined) {
-        lowerHtml = html.toLowerCase();
-      }
-      const closeNeedle = `</${tagName}`;
-      let searchPos = index;
-      let closedAt = -1;
-      while (searchPos < len) {
-        const closeIdx = lowerHtml.indexOf(closeNeedle, searchPos);
-        if (closeIdx === -1) {
-          break;
-        }
-        const afterIdx = closeIdx + closeNeedle.length;
-        const afterChar = html[afterIdx];
-        if (afterChar === '>') {
-          closedAt = afterIdx + 1;
-          break;
-        }
-        if (afterChar === undefined || /[\s/]/.test(afterChar)) {
-          const closeGt = html.indexOf('>', afterIdx);
-          closedAt = closeGt === -1 ? len : closeGt + 1;
-          break;
-        }
-        searchPos = afterIdx;
-      }
-      index = closedAt === -1 ? len : closedAt;
+      // Match in the original string: Unicode lowercasing can change its length
+      // (for example, İ becomes two code points) and invalidate source offsets.
+      const closingTag =
+        tagName === 'script' ? /<\/script(?=[\s/>]|$)/gi : /<\/style(?=[\s/>]|$)/gi;
+      closingTag.lastIndex = index;
+      const match = closingTag.exec(html);
+      const closeGt = match ? html.indexOf('>', match.index + match[0].length) : -1;
+      index = closeGt === -1 ? len : closeGt + 1;
       continue;
     }
 

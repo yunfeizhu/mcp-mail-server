@@ -291,12 +291,35 @@ export class IMAPClient extends EventEmitter {
     }
 
     return this.runOperation('LIST', (imap, resolve, reject) => {
-      imap.getBoxes((error, boxes) => {
+      const onBoxes = (error: Error | null, boxes: Imap.MailBoxes) => {
         if (error) {
           reject(new Error(`Failed to get boxes: ${error.message}`));
           return;
         }
         resolve(boxes);
+      };
+
+      if (!imap.serverSupports('SPECIAL-USE')) {
+        imap.getBoxes(onBoxes);
+        return;
+      }
+
+      // imap@0.8.19 exposes only plain LIST and legacy XLIST publicly. Its
+      // existing LIST response parser also handles RFC 6154 role attributes.
+      const specialUseImap = imap as Imap & {
+        _enqueue(command: string, callback: typeof onBoxes): void;
+      };
+      specialUseImap._enqueue('LIST "" "*" RETURN (SPECIAL-USE)', (error, boxes) => {
+        const responseType = String(
+          (error as (Error & { type?: unknown }) | null)?.type || '',
+        ).toLowerCase();
+        // Fall back only after a definitive protocol rejection, never after a
+        // transport failure on a connection that may already be unusable.
+        if (responseType === 'bad' || responseType === 'no') {
+          imap.getBoxes(onBoxes);
+          return;
+        }
+        onBoxes(error, boxes);
       });
     });
   }
