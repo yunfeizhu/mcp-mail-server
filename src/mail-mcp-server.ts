@@ -12,7 +12,7 @@ import {
   SentAppendError,
 } from './imap-client';
 import { type EmailOptions, type RawMessageBuildResult } from './smtp-client';
-import { EMAIL_CONFIG } from './config';
+import { EMAIL_CONFIG, searchOnly } from './config';
 import { SerialTaskQueue } from './async-queue';
 import { FileAccessPolicy } from './file-access-policy';
 import {
@@ -68,7 +68,7 @@ export class MailMCPServer {
 
   constructor(options: { registerProcessHandlers?: boolean } = {}) {
     // 验证配置
-    this.validateConfig();
+    if (!searchOnly) this.validateConfig();
     this.searchService = new MailSearchService({
       ensureIMAPConnection: () => this.connections.ensure(true, false),
       getIMAPClient: () => this.connections.imap,
@@ -77,6 +77,10 @@ export class MailMCPServer {
       maxResponseCharacters: EMAIL_CONFIG.FILES.maxResponseCharacters,
       maxSearchCandidates: EMAIL_CONFIG.FILES.maxSearchCandidates,
       maxSearchHeaderBytes: EMAIL_CONFIG.FILES.maxSearchHeaderBytes,
+      personalAddresses:
+        searchOnly && process.env.MAIL_PERSONAL_ADDRESSES
+          ? new Set<string>(JSON.parse(process.env.MAIL_PERSONAL_ADDRESSES))
+          : undefined,
     });
     this.server = new McpServer({
       name: 'mcp-mail',
@@ -111,6 +115,13 @@ export class MailMCPServer {
 
   private setupToolHandlers(): void {
     for (const tool of MAIL_TOOLS) {
+      if (
+        searchOnly &&
+        tool.name !== 'search_messages' &&
+        tool.name !== 'find_unreplied_messages'
+      ) {
+        continue;
+      }
       this.server.registerTool(
         tool.name,
         {
@@ -148,6 +159,7 @@ export class MailMCPServer {
       case 'list_mailboxes':
         return await this.handleListMailboxes();
       case 'search_messages':
+        if (searchOnly && args.includeBody) throw new Error('Search returns headers only');
         return await this.searchService.searchMessages(args as unknown as SearchMessagesArgs);
       case 'find_unreplied_messages':
         return await this.searchService.findUnrepliedMessages(

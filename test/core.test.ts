@@ -2471,6 +2471,44 @@ test('MailSearchService finds the newest exact sent thread after normalizing rep
   assert.equal(searchCriteria[2][0], 'SINCE');
 });
 
+test('personal scope filters before limits and keeps Sent evidence for replies', async () => {
+  let mailbox = '';
+  const service = new MailSearchService({
+    personalAddresses: new Set(['me@example.org']),
+    ensureIMAPConnection: async () => {},
+    findSentMailbox: async () => 'Sent',
+    getIMAPClient: () => ({
+      async openBox(name, readOnly) {
+        assert.equal(readOnly, true);
+        mailbox = name;
+        return { uidvalidity: 91 };
+      },
+      async search() {
+        return [1, 2];
+      },
+      async fetchMessages() {
+        return mailbox === 'Sent'
+          ? [{ to: 'them@example.org', inReplyTo: '<target@example.org>' }]
+          : [
+              { uid: 1, date: '2026-01-02', to: 'someone@example.org' },
+              {
+                uid: 2,
+                date: '2026-01-01',
+                cc: 'ME@example.org',
+                messageId: '<target@example.org>',
+              },
+            ];
+      },
+    }),
+    maxSearchCandidates: 10,
+    maxSearchHeaderBytes: 1024,
+  });
+  const response = await service.searchMessages({ mailboxes: ['INBOX'], limit: 1 });
+  assert.equal(JSON.parse(response.content[0].text).messages[0].uid, 2);
+  const replies = await service.findUnrepliedMessages({ sender: 'them@example.org', limit: 1 });
+  assert.equal(JSON.parse(replies.content[0].text).repliedCount, 1);
+});
+
 test('MailSearchService applies the limit after sorting all bounded candidates by date', async () => {
   const fetchedUIDs = [];
   const service = new MailSearchService({

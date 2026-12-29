@@ -79,6 +79,39 @@ function waitForChildClose(
   });
 }
 
+test('search-only mode starts without SMTP and exposes only header searches', async () => {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: ['dist/index.js'],
+    env: {
+      MAIL_SEARCH_ONLY: 'true',
+      IMAP_HOST: 'localhost',
+      IMAP_PORT: '993',
+      IMAP_SECURE: 'true',
+      EMAIL_USER: 'smoke@example.com',
+      EMAIL_PASS: 'not-used',
+    },
+    stderr: 'pipe',
+  });
+  const client = new Client({ name: 'search-test', version: '1' });
+  try {
+    await client.connect(transport);
+    const { tools } = await client.listTools();
+    assert.deepEqual(
+      tools.map(tool => tool.name),
+      ['search_messages', 'find_unreplied_messages'],
+    );
+    const result = await client.callTool({
+      name: 'search_messages',
+      arguments: { includeBody: true },
+    });
+    assert.equal(result.isError, true);
+    assert.match(JSON.stringify(result.content), /headers only/);
+  } finally {
+    await client.close();
+  }
+});
+
 test('stdio server initializes and exposes mailbox-scoped message tools', async () => {
   const transport = new StdioClientTransport({
     command: process.execPath,

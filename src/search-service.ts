@@ -11,10 +11,11 @@ import {
   type SearchMessagesArgs,
   type SearchResult,
 } from './mail-types';
-import { cleanReplySubject } from './mail-utils';
+import { cleanReplySubject, extractEmailsFromAddressField } from './mail-utils';
 import { parseMailboxName } from './message-ref';
 
 interface MailSearchServiceDependencies {
+  personalAddresses?: ReadonlySet<string>;
   ensureIMAPConnection: () => Promise<void>;
   getIMAPClient: () => IMAPClient;
   findSentMailbox: () => Promise<string | null>;
@@ -37,6 +38,7 @@ interface CollectedSearch {
 }
 
 interface CollectOptions {
+  checkRecipients?: boolean;
   candidateBudget?: SearchCandidateBudget;
   criteria?: any[];
 }
@@ -122,6 +124,7 @@ export class MailSearchService {
       const candidateBudget = this.createCandidateBudget();
       const collected = await this.collectMessages(normalizedArgs, {
         candidateBudget,
+        checkRecipients: true,
       });
       const selected = collected.messages
         .sort((left, right) => this.messageTimestamp(right) - this.messageTimestamp(left))
@@ -170,6 +173,7 @@ export class MailSearchService {
       await this.dependencies.ensureIMAPConnection();
       const incoming = await this.collectMessages(incomingQuery, {
         candidateBudget,
+        checkRecipients: true,
       });
       if (incoming.warning) {
         throw new Error(
@@ -293,7 +297,16 @@ export class MailSearchService {
           false,
           candidateBudget.headerBytes,
         );
-        const filtered = fetched.filter(message => this.isWithinExactRange(message, exactRange));
+        // Scope incoming results before limiting them. Sent thread headers are
+        // evidence of replies to other people and must bypass this filter.
+        const addresses = options.checkRecipients && this.dependencies.personalAddresses;
+        const filtered = fetched.filter(message => {
+          if (!this.isWithinExactRange(message, exactRange)) return false;
+          if (!addresses) return true;
+          return extractEmailsFromAddressField([message.to, message.cc]).some(address =>
+            addresses.has(address.toLowerCase()),
+          );
+        });
 
         messages.push(...filtered);
         totalMatches += filtered.length;

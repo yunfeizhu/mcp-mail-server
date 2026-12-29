@@ -6,6 +6,7 @@ import { parseMailboxName } from './message-ref';
 
 export interface IMAPConfig {
   host: string;
+  servername?: string;
   port: number;
   username: string;
   password: string;
@@ -180,7 +181,7 @@ export class IMAPClient extends EventEmitter {
         tls: this.config.tls || false,
         tlsOptions: {
           rejectUnauthorized: this.config.tlsRejectUnauthorized !== false,
-          servername: this.config.host,
+          servername: this.config.servername ?? this.config.host,
         },
         connTimeout: this.config.connTimeout ?? 60000,
         authTimeout: this.config.authTimeout ?? 30000,

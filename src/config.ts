@@ -89,12 +89,14 @@ if (!imapSecure) {
     'IMAP_SECURE=false is not supported because the current IMAP client cannot guarantee STARTTLS before authentication. Use an implicit TLS IMAP endpoint, normally port 993.',
   );
 }
-const smtpSecure = getRequiredBooleanEnvVar('SMTP_SECURE');
+export const searchOnly = getOptionalBooleanEnvVar('MAIL_SEARCH_ONLY', false);
+const smtpSecure = searchOnly || getRequiredBooleanEnvVar('SMTP_SECURE');
 
 export const EMAIL_CONFIG = {
   // IMAP配置（接收邮件）
   IMAP: {
     host: getRequiredEnvVar('IMAP_HOST'),
+    servername: getOptionalEnvVar('IMAP_TLS_SERVERNAME', getRequiredEnvVar('IMAP_HOST')),
     port: getRequiredPortEnvVar('IMAP_PORT'),
     username: getRequiredEnvVar('EMAIL_USER'),
     password: getRequiredEnvVar('EMAIL_PASS'),
@@ -109,10 +111,10 @@ export const EMAIL_CONFIG = {
 
   // SMTP配置（发送邮件）
   SMTP: {
-    host: getRequiredEnvVar('SMTP_HOST'),
-    port: getRequiredPortEnvVar('SMTP_PORT'),
-    username: getRequiredEnvVar('EMAIL_USER'),
-    password: getRequiredEnvVar('EMAIL_PASS'),
+    host: searchOnly ? '' : getRequiredEnvVar('SMTP_HOST'),
+    port: searchOnly ? 0 : getRequiredPortEnvVar('SMTP_PORT'),
+    username: searchOnly ? '' : getRequiredEnvVar('EMAIL_USER'),
+    password: searchOnly ? '' : getRequiredEnvVar('EMAIL_PASS'),
     secure: smtpSecure,
     requireTLS: !smtpSecure,
     tlsRejectUnauthorized: getOptionalBooleanEnvVar('SMTP_TLS_REJECT_UNAUTHORIZED', true),
