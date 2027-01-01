@@ -15,6 +15,7 @@ const MAX_BODY_LENGTH = 10_000_000;
 const MAX_SEARCH_TEXT_LENGTH = 4096;
 const MAX_PATH_LENGTH = 4096;
 const MAX_ATTACHMENT_FILENAME_LENGTH = 1024;
+const MAX_SAVE_AS_LENGTH = 255;
 const MAX_BATCH_UIDS = 200;
 
 const mailboxSchema = z
@@ -551,6 +552,14 @@ export const MAIL_TOOLS = [
           .max(MAX_ATTACHMENT_FILENAME_LENGTH)
           .describe(
             'Exact attachment filename. Mutually exclusive with attachmentIndex; duplicate filenames must be selected by index.',
+          )
+          .optional(),
+        saveAs: z
+          .string()
+          .min(1)
+          .max(MAX_SAVE_AS_LENGTH)
+          .describe(
+            'Optional new filename when exactly one attachment is saved. Plain filename without a path; must keep the original extension. An existing file is never overwritten; a numeric suffix is added instead.',
           )
           .optional(),
         returnBase64: z

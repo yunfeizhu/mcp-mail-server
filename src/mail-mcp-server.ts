@@ -15,6 +15,7 @@ import { type EmailOptions, type RawMessageBuildResult } from './smtp-client';
 import { EMAIL_CONFIG } from './config';
 import { SerialTaskQueue } from './async-queue';
 import { FileAccessPolicy } from './file-access-policy';
+import { assertPlainFilename } from './path-policy';
 import {
   type MessageRef,
   parseMailboxName,
@@ -727,6 +728,7 @@ export class MailMCPServer {
     const savePath = args.savePath;
     const attachmentIndex = args.attachmentIndex;
     const attachmentFilename = args.attachmentFilename;
+    const saveAs = args.saveAs;
     const returnBase64 = args.returnBase64 || false;
 
     if (typeof savePath !== 'string' || !savePath) {
@@ -744,6 +746,7 @@ export class MailMCPServer {
     ) {
       throw new Error('attachmentFilename must be a non-empty string');
     }
+    if (saveAs !== undefined) assertPlainFilename(saveAs, 'saveAs');
     await this.connections.ensure(true, false);
 
     try {
@@ -809,6 +812,20 @@ export class MailMCPServer {
         attachmentsToSave = allAttachments;
       }
 
+      if (saveAs !== undefined) {
+        if (attachmentsToSave.length !== 1) {
+          throw new Error(
+            'saveAs requires exactly one attachment; select it with attachmentIndex or attachmentFilename',
+          );
+        }
+        const originalExtension = path.extname(attachmentsToSave[0].filename).toLowerCase();
+        if (path.extname(saveAs).toLowerCase() !== originalExtension) {
+          throw new Error(
+            `saveAs must keep the original file extension: ${JSON.stringify(originalExtension)}`,
+          );
+        }
+      }
+
       for (const att of attachmentsToSave) {
         if (att.size > EMAIL_CONFIG.FILES.maxAttachmentBytes) {
           throw new Error(
@@ -838,7 +855,7 @@ export class MailMCPServer {
           const base64 = returnBase64 ? att.content.toString('base64') : undefined;
           const targetPath = await this.fileAccessPolicy.writeNewFile(
             savePath,
-            att.filename,
+            saveAs ?? att.filename,
             att.content,
           );
           console.error(`[Attachment] Saved: ${targetPath} (${att.size} bytes)`);

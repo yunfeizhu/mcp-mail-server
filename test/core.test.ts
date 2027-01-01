@@ -2078,6 +2078,85 @@ test('MailMCPServer selects one attachment by exact filename', async () => {
   await server.server.close();
 });
 
+test('MailMCPServer saves a single attachment under a caller-supplied filename', async () => {
+  const [, { MailMCPServer }] = await loadMailRuntime();
+  const server = new MailMCPServer({ registerProcessHandlers: false });
+  let connections = 0;
+  server.connections = {
+    ensure: async () => {
+      connections += 1;
+    },
+    imap: {
+      async fetchMessageAttachments() {
+        return ['scan.PDF', 'notes.txt'].map((filename, index) => ({
+          index,
+          filename,
+          contentType: 'application/octet-stream',
+          size: 4,
+          content: Buffer.from('data'),
+        }));
+      },
+    },
+  };
+  server.getMessageByRef = async () => ({
+    uid: 42,
+    sourceMailbox: 'INBOX',
+    uidValidity: 7,
+    flags: [],
+    date: '2026-09-18T00:00:00.000Z',
+    size: 100,
+    subject: 'Attachments',
+    from: 'sender@example.com',
+    to: 'recipient@example.com',
+  });
+  const writes: string[] = [];
+  server.fileAccessPolicy = {
+    async writeNewFile(_directory, filename) {
+      writes.push(filename);
+      return `/allowed/${filename}`;
+    },
+  };
+  const save = (args: Record<string, unknown>) =>
+    server.handleSaveAttachment({ mailbox: 'INBOX', uid: 42, savePath: '/allowed', ...args });
+
+  const response = await save({ attachmentIndex: 0, saveAs: '20270101 Invoice.pdf' });
+  const result = JSON.parse(response.content[0].text);
+  assert.deepEqual(writes, ['20270101 Invoice.pdf']);
+  assert.equal(result.savedFiles[0].filename, 'scan.PDF');
+  assert.equal(result.savedFiles[0].savedPath, '/allowed/20270101 Invoice.pdf');
+
+  await assert.rejects(() => save({ saveAs: 'all.pdf' }), /requires exactly one attachment/);
+  await assert.rejects(
+    () => save({ attachmentIndex: 0, saveAs: 'invoice.exe' }),
+    /must keep the original file extension: "\.pdf"/,
+  );
+
+  const connectionsBefore = connections;
+  for (const saveAs of [
+    '',
+    '../invoice.pdf',
+    'sub/invoice.pdf',
+    'sub\\invoice.pdf',
+    'invoice.pdf:stream',
+    ' invoice.pdf',
+    'invoice.pdf.',
+    'line\nbreak.pdf',
+    'NUL.pdf',
+    'com1.pdf',
+    `${'a'.repeat(252)}.pdf`,
+    7,
+  ]) {
+    await assert.rejects(
+      () => save({ attachmentIndex: 0, saveAs }),
+      /saveAs must be a plain filename/,
+      JSON.stringify(saveAs),
+    );
+  }
+  assert.equal(connections, connectionsBefore);
+  assert.equal(writes.length, 1);
+  await server.server.close();
+});
+
 test('MailMCPServer exposes an ambiguous permanent deletion as a structured error', async () => {
   const [, { MailMCPServer }] = await loadMailRuntime();
   const server = new MailMCPServer({ registerProcessHandlers: false });
