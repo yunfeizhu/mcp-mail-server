@@ -212,7 +212,9 @@ export class FileAccessPolicy {
 
       const openedStats = await handle.stat();
       try {
-        if (!openedStats.isFile() || openedStats.nlink !== 1) {
+        // Some filesystems without hard-link support, such as the Google Drive
+        // for desktop virtual drive on Windows, report a link count of 0.
+        if (!openedStats.isFile() || openedStats.nlink > 1) {
           throw new Error(
             `Refusing to write attachment through a non-regular or multiply-linked file: ${targetPath}`,
           );

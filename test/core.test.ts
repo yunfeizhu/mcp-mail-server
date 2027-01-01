@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import {
   mkdtemp,
+  open,
   readFile,
   realpath,
   rename,
@@ -3598,5 +3599,39 @@ test('MailMCPServer.create_draft respects explicit mailbox override, fails offli
     assert.equal(unknownPayload.error.outcome, 'unknown');
   } finally {
     await server.server.close();
+  }
+});
+
+test('attachment writes accept a zero link count and still reject multiply-linked files', async t => {
+  const allowedRoot = await mkdtemp(path.join(tmpdir(), 'mail-mcp-nlink-'));
+  try {
+    const probePath = path.join(allowedRoot, 'probe.txt');
+    const probe = await open(probePath, 'w');
+    const handlePrototype = Object.getPrototypeOf(probe);
+    await probe.close();
+
+    const originalStat = handlePrototype.stat;
+    let reportedLinks = 0;
+    t.mock.method(handlePrototype, 'stat', async function (this: unknown, ...args: unknown[]) {
+      const stats = await originalStat.apply(this, args);
+      stats.nlink = reportedLinks;
+      return stats;
+    });
+
+    const policy = new FileAccessPolicy({ allowedRoots: [allowedRoot], maxAttachmentBytes: 4 });
+    const saved = await policy.writeNewFile(allowedRoot, 'zero.txt', Buffer.from('1234'));
+    assert.equal((await readFile(saved)).toString(), '1234');
+
+    reportedLinks = 2;
+    await assert.rejects(
+      () => policy.writeNewFile(allowedRoot, 'linked.txt', Buffer.from('1234')),
+      /multiply-linked file/,
+    );
+    await assert.rejects(
+      () => stat(path.join(allowedRoot, 'linked.txt')),
+      (error: any) => error.code === 'ENOENT',
+    );
+  } finally {
+    await rm(allowedRoot, { recursive: true, force: true });
   }
 });
